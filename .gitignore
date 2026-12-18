@@ -1,0 +1,4 @@
+﻿node_modules/
+src-tauri/target/
+games.json
+icons_cache/

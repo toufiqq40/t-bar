@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>T-BAR</title>
+  <link rel="stylesheet" href="bar.css" />
+</head>
+<body>
+  <div class="bar-shell" id="barShell">
+    <!-- Normal Bar View -->
+    <div class="normal-view" id="normalView">
+      <div class="status-strip">
+        <div class="status-left">
+          <span id="statusDate">--</span>
+          <span class="dot">•</span>
+          <span id="statusTime">--:--</span>
+          <span class="dot">•</span>
+          <span id="sessionTimer" class="session-badge idle">Idle</span>
+        </div>
+      </div>
+
+      <div class="content-row">
+        <div class="games-strip" id="gamesStrip"></div>
+
+        <div class="actions-strip hidden" id="actionsStrip">
+          <button class="pill nav-item hidden" id="pillOsd" data-action="osd">
+            <span class="pill-dot on" id="osdDot"></span>
+            <span id="osdLabel">OSD: ON</span>
+          </button>
+
+          <button class="pill nav-item hidden" id="pillExitMsi" data-action="exit-msi">
+            Exit MSI
+          </button>
+
+          <button class="pill danger nav-item hidden" id="pillKill" data-action="kill">
+            Force Kill
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Stylish Vertical Confirmation Card (Force Kill & Exit & Switch) -->
+    <div class="confirm-view hidden" id="confirmView">
+      <div class="confirm-title" id="confirmTitle">Quit Game?</div>
+      <div class="confirm-sub" id="confirmSub">Choose an action below</div>
+      <div class="confirm-buttons">
+        <button class="confirm-btn danger confirm-nav" id="confirmYesBtn" data-action="confirm-yes">
+          Force Kill
+        </button>
+        <button class="confirm-btn cancel confirm-nav" id="confirmNoBtn" data-action="confirm-no">
+          Cancel
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script src="bar.js"></script>
+</body>
+</html>

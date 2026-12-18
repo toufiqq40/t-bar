@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>T-BAR</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-dot"></div>
+        <h1>T-BAR</h1>
+      </div>
+      <nav class="tabs">
+        <button class="btn small" id="quickSoundBtn" title="Toggle navigation sound">Sound: ON</button>
+        <button class="tab active" data-tab="library">Library</button>
+        <button class="tab" data-tab="settings">Settings</button>
+      </nav>
+    </header>
+
+    <div class="status-banner hidden" id="activeBanner">
+      <span id="activeBannerText">Game running...</span>
+      <button class="btn danger small" id="bannerKillBtn">Force Kill</button>
+    </div>
+
+    <main class="view active" id="view-library">
+      <div class="view-header">
+        <div>
+          <h2>Your Games</h2>
+          <p class="subtitle">Tap controller <strong>Home</strong> for T-BAR overlay • <strong>A</strong> launch • <strong>B</strong> hide to tray.</p>
+        </div>
+        <button class="btn primary" id="addGameBtn">+ Add Game</button>
+      </div>
+
+      <div class="games-grid" id="gamesGrid"></div>
+    </main>
+
+    <main class="view" id="view-settings">
+      <div class="view-header">
+        <div>
+          <h2>Settings</h2>
+          <p class="subtitle">Saved locally in portable <code>games.json</code> next to T-BAR. OSD toggle uses <code>Ctrl + Q</code>.</p>
+        </div>
+      </div>
+
+      <div class="settings-card">
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">Auto-Start with Windows</div>
+            <div class="setting-desc">Starts silently into the system tray when Windows boots.</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="setAutoStart" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">24-Hour Clock Format</div>
+            <div class="setting-desc">Turn off for 12-hour AM/PM time on T-BAR.</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="set24h" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">Mute Navigation Sounds</div>
+            <div class="setting-desc">Silences open, close, move, select, and force-kill cues.</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="setMuted" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="field">
+          <label for="setVolume">UI Sound Volume: <span id="volumeLabel">60%</span></label>
+          <input type="range" id="setVolume" min="0" max="100" value="60" />
+        </div>
+
+        <div class="field">
+          <label for="setAfterburner">MSI Afterburner Path (.exe)</label>
+          <div class="input-with-btn">
+            <input type="text" id="setAfterburner" placeholder="C:\Users\toufiq\Desktop\softwares\MSI Afterburner\MSIAfterburner.exe" />
+            <button class="btn" id="browseAfterburnerBtn">Browse…</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="setRtss">RTSS Path (.exe)</label>
+          <div class="input-with-btn">
+            <input type="text" id="setRtss" placeholder="C:\Users\toufiq\Desktop\softwares\RivaTuner Statistics Server\RTSS.exe" />
+            <button class="btn" id="browseRtssBtn">Browse…</button>
+          </div>
+        </div>
+
+        <div class="settings-actions">
+          <button class="btn primary" id="saveSettingsBtn">Save Settings</button>
+          <span class="save-msg" id="saveMsg"></span>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <div class="modal-backdrop hidden" id="gameModal">
+    <div class="modal">
+      <h3 id="modalTitle">Add Game</h3>
+      <input type="hidden" id="gameId" />
+
+      <div class="field">
+        <label for="gameName">Game Name</label>
+        <input type="text" id="gameName" placeholder="e.g., Cuphead" />
+      </div>
+
+      <div class="field">
+        <label for="gameExe">Game Executable (.exe)</label>
+        <div class="input-with-btn">
+          <input type="text" id="gameExe" placeholder="C:\Games\MyGame\game.exe" />
+          <button class="btn" id="browseExeBtn">Browse…</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="gameLogo">Custom Logo / Icon Image (optional)</label>
+        <div class="input-with-btn">
+          <input type="text" id="gameLogo" placeholder="Leave blank to auto-detect HD icon" />
+          <button class="btn" id="browseLogoBtn">Browse…</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="gameArgs">Launch Arguments (optional)</label>
+        <input type="text" id="gameArgs" placeholder="-fullscreen -dx12" />
+      </div>
+
+      <div class="field">
+        <label for="gameWorkDir">Working Directory (optional)</label>
+        <input type="text" id="gameWorkDir" placeholder="Leave blank to use the .exe folder" />
+      </div>
+
+      <div class="field">
+        <label for="gamePlaytimeHours">Playtime (hours)</label>
+        <input type="number" id="gamePlaytimeHours" step="0.1" min="0" value="0.0" />
+      </div>
+
+      <div class="modal-actions">
+        <button class="btn" id="cancelModalBtn">Cancel</button>
+        <button class="btn primary" id="saveGameBtn">Save Game</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="main.js"></script>
+</body>
+</html>
