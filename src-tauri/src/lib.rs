@@ -548,21 +548,25 @@ fn quit(app: &AppHandle) {
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     let start_minimized = args.iter().any(|a| a == "--minimized");
+    let app_state = match AppState::new() {
+        Ok(state) => state,
+        Err(e) => {
+            windows_ops::show_startup_error(&e);
+            return;
+        }
+    };
 
+    // Config windows can load and invoke commands before setup() runs.
+    // Every state they access must therefore be registered on the Builder.
     tauri::Builder::default()
+        .manage(app_state)
+        .manage(OverlayManager::new())
+        .manage(ProcessManager::new())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             open_main_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
-            let app_state = AppState::new().map_err(|e| {
-                windows_ops::show_startup_error(&e);
-                std::io::Error::new(std::io::ErrorKind::InvalidData, e)
-            })?;
-            app.manage(app_state);
-            app.manage(OverlayManager::new());
-            app.manage(ProcessManager::new());
-
             let open_item = MenuItem::with_id(app, "open_main", "Open T-BAR", true, None::<&str>)?;
             let bar_item =
                 MenuItem::with_id(app, "toggle_bar", "Show / Hide Bar", true, None::<&str>)?;
