@@ -179,14 +179,14 @@ test("a failed hide re-opens the island instead of leaving an invisible bar", as
     assert.equal(shell.classList.contains("open"), true);
 
     stub.state.failHide = true;
-    stub.handlers["bar-close"]();
-    await nextFrames(500);
+    // Await the actual recovery animation. On Windows, timer granularity can
+    // make closing + reopening exceed a fixed 500 ms sleep.
+    await stub.handlers["bar-close"]();
     assert.equal(shell.classList.contains("open"), true, "island must be visible after a failed hide");
     assert.equal(shell.classList.contains("closing"), false);
     assert.match(String(stub.state.lastAlert), /Could not hide the bar/);
 
-    stub.handlers["bar-close"]();
-    await nextFrames(500);
+    await stub.handlers["bar-close"]();
     assert.equal(shell.classList.contains("open"), false, "a retry must close the bar");
   } finally {
     stub.stopTimers();
