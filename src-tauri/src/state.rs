@@ -17,6 +17,7 @@ pub struct GameEntry {
     pub logo_path: String,
     pub args: String,
     pub working_dir: String,
+    pub tracked_exe_path: String,
     pub playtime_seconds: u64,
     pub last_played: u64,
 }
@@ -30,9 +31,21 @@ impl Default for GameEntry {
             logo_path: String::new(),
             args: String::new(),
             working_dir: String::new(),
+            tracked_exe_path: String::new(),
             playtime_seconds: 0,
             last_played: 0,
         }
+    }
+}
+
+impl GameEntry {
+    /// Metadata edits must not overwrite playtime recorded since the form opened.
+    pub fn apply_edit(&mut self, mut next: Self, playtime_edited: bool) {
+        next.last_played = self.last_played;
+        if !playtime_edited {
+            next.playtime_seconds = self.playtime_seconds;
+        }
+        *self = next;
     }
 }
 
@@ -70,6 +83,7 @@ pub struct LauncherData {
 pub struct AppState {
     pub data: Mutex<LauncherData>,
     pub data_path: PathBuf,
+    pub icon_cache_path: PathBuf,
     pub bar_operation: Mutex<()>,
     pub bar_visible: Mutex<bool>,
     pub prev_hwnd: Mutex<isize>,
@@ -86,12 +100,30 @@ impl AppState {
             .ok()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("."));
-        let data_path = exe_dir.join("games.json");
-        let data = load_data(&data_path)?;
+        let data_dir = dirs::data_local_dir()
+            .ok_or_else(|| "Could not locate your application-data directory.".to_string())?
+            .join("com.local.tbar");
+        let cache_dir = dirs::cache_dir()
+            .ok_or_else(|| "Could not locate your cache directory.".to_string())?
+            .join("com.local.tbar");
+        Self::from_directories(&data_dir, &cache_dir, &exe_dir)
+    }
+
+    fn from_directories(
+        data_dir: &Path,
+        cache_dir: &Path,
+        legacy_dir: &Path,
+    ) -> Result<Self, String> {
+        fs::create_dir_all(data_dir)
+            .map_err(|e| format!("Could not create {}: {e}", data_dir.display()))?;
+        let data_path = data_dir.join("games.json");
+        let icon_cache_path = cache_dir.join("icons_cache");
+        let data = load_or_migrate_data(&data_path, &icon_cache_path, legacy_dir)?;
 
         Ok(Self {
             data: Mutex::new(data),
             data_path,
+            icon_cache_path,
             bar_operation: Mutex::new(()),
             bar_visible: Mutex::new(false),
             prev_hwnd: Mutex::new(0),
@@ -110,6 +142,35 @@ impl AppState {
         *guard = next;
         Ok(result)
     }
+}
+
+/// Prefer the per-user library. Import the portable file once, without deleting it.
+fn load_or_migrate_data(
+    path: &Path,
+    icon_cache: &Path,
+    legacy_dir: &Path,
+) -> Result<LauncherData, String> {
+    if path.try_exists().map_err(|e| e.to_string())? {
+        return load_data(path);
+    }
+    let legacy_path = legacy_dir.join("games.json");
+    if !legacy_path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(LauncherData::default());
+    }
+    let mut data = load_data(&legacy_path)?;
+    let legacy_icons = legacy_dir.join("icons_cache");
+    for game in &mut data.games {
+        let old_icon = Path::new(&game.logo_path);
+        if old_icon.starts_with(&legacy_icons) && old_icon.is_file() {
+            fs::create_dir_all(icon_cache).map_err(|e| e.to_string())?;
+            let target = icon_cache.join(old_icon.file_name().ok_or("Invalid cached icon path.")?);
+            fs::copy(old_icon, &target)
+                .map_err(|e| format!("Could not migrate {}: {e}", old_icon.display()))?;
+            game.logo_path = target.to_string_lossy().into_owned();
+        }
+    }
+    save_data_atomic(path, &data)?;
+    Ok(data)
 }
 
 pub fn load_data(path: &Path) -> Result<LauncherData, String> {
@@ -261,6 +322,7 @@ mod tests {
         assert!(data.settings.ui_muted);
         assert_eq!(data.settings.ui_volume, 0.6);
         assert!(data.settings.rtss_path.is_empty());
+        assert!(data.games[0].tracked_exe_path.is_empty());
     }
 
     #[test]
@@ -310,6 +372,107 @@ mod tests {
         assert_eq!(load_data(&path).unwrap().games[0].id, "g1");
         assert!(!tmp_path.exists());
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn metadata_edits_preserve_concurrently_recorded_playtime() {
+        let mut current = GameEntry {
+            name: "Old".into(),
+            playtime_seconds: 4200,
+            last_played: 123,
+            ..GameEntry::default()
+        };
+        let stale_form = GameEntry {
+            name: "Renamed".into(),
+            playtime_seconds: 3600,
+            ..GameEntry::default()
+        };
+        current.apply_edit(stale_form, false);
+        assert_eq!(current.name, "Renamed");
+        assert_eq!(current.playtime_seconds, 4200);
+        assert_eq!(current.last_played, 123);
+        current.apply_edit(GameEntry::default(), true);
+        assert_eq!(current.playtime_seconds, 0);
+        assert_eq!(current.last_played, 123);
+    }
+
+    #[test]
+    fn portable_library_and_icons_are_imported_once_without_modifying_originals() {
+        let root = std::env::temp_dir().join(generate_id());
+        let legacy = root.join("installation");
+        let user = root.join("user-data");
+        let cache = root.join("user-cache");
+        fs::create_dir_all(legacy.join("icons_cache")).unwrap();
+        let icon = legacy.join("icons_cache").join("game.png");
+        fs::write(&icon, b"cached icon").unwrap();
+        let mut original = LauncherData::default();
+        original.games.push(GameEntry {
+            id: "g1".into(),
+            name: "Game".into(),
+            exe_path: "game.exe".into(),
+            logo_path: icon.to_string_lossy().into_owned(),
+            playtime_seconds: 42,
+            ..GameEntry::default()
+        });
+        save_data_atomic(&legacy.join("games.json"), &original).unwrap();
+        let state = AppState::from_directories(&user, &cache, &legacy).unwrap();
+        let imported = load_data(&state.data_path).unwrap();
+        assert_eq!(imported.games[0].playtime_seconds, 42);
+        assert_eq!(
+            Path::new(&imported.games[0].logo_path),
+            cache.join("icons_cache/game.png").as_path()
+        );
+        assert_eq!(
+            fs::read(&imported.games[0].logo_path).unwrap(),
+            b"cached icon"
+        );
+        assert_eq!(
+            load_data(&legacy.join("games.json")).unwrap().games[0].logo_path,
+            original.games[0].logo_path
+        );
+        assert!(icon.is_file());
+        state
+            .update(|data| data.games[0].name = "New user value".into())
+            .unwrap();
+        let reopened = AppState::from_directories(&user, &cache, &legacy).unwrap();
+        assert_eq!(
+            reopened.data.lock().unwrap().games[0].name,
+            "New user value"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_migration_never_creates_an_empty_replacement() {
+        let root = std::env::temp_dir().join(generate_id());
+        let legacy = root.join("installation");
+        let user = root.join("user");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("games.json"), "{invalid").unwrap();
+        assert!(AppState::from_directories(&user, &root.join("cache"), &legacy).is_err());
+        assert!(!user.join("games.json").exists());
+        assert_eq!(
+            fs::read_to_string(legacy.join("games.json")).unwrap(),
+            "{invalid"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fresh_install_uses_user_storage_without_writing_to_the_installation() {
+        let root = std::env::temp_dir().join(generate_id());
+        let legacy = root.join("absent-installation");
+        let user = root.join("user");
+        let state = AppState::from_directories(&user, &root.join("cache"), &legacy).unwrap();
+        state.update(|data| data.settings.ui_muted = true).unwrap();
+        assert!(
+            load_data(&user.join("games.json"))
+                .unwrap()
+                .settings
+                .ui_muted
+        );
+        assert!(!legacy.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

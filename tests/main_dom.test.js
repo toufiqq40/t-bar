@@ -1,0 +1,149 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+import { El, nextFrames } from "./dom_stub.js";
+import * as utils from "../src/utils.js";
+
+// Separate VM per test: exercise the real launcher event handlers, not copies
+// of its state-management logic. No production exports are needed for testing.
+const source = fs.readFileSync(new URL("../src/main.js", import.meta.url), "utf8")
+  .replace(/^import .*;\n/, "");
+
+async function boot() {
+  const nodes = new Map();
+  const handlers = {};
+  const calls = [];
+  const alerts = [];
+  const state = {
+    data: {
+      games: [{ id: "g1", name: "Game", exe_path: "C:/old.exe", args: "--old",
+        working_dir: "C:/old", tracked_exe_path: "", logo_path: "C:/icon.png", playtime_seconds: 3600 }],
+      settings: { ui_volume: 0.6, rtss_path: "", afterburner_path: "" },
+    },
+    selection: "C:/tools/RTSS.exe",
+    extractIcon: async () => "C:/new-icon.png",
+  };
+  class Input extends El {
+    constructor(tag) {
+      super(tag);
+      this.value = "";
+      this.checked = false;
+      this.handlers = {};
+    }
+    addEventListener(type, fn) { this.handlers[type] = fn; }
+  }
+  function get(id) {
+    if (!nodes.has(id)) nodes.set(id, new Input("input"));
+    return nodes.get(id);
+  }
+  get("gameModal").classList.add("hidden");
+  const context = vm.createContext({
+    ...utils, console, setTimeout, clearTimeout,
+    alert: (message) => alerts.push(String(message)), confirm: () => true,
+    document: { getElementById: get, querySelectorAll: () => [], createElement: (tag) => new Input(tag) },
+    window: { __TAURI__: {
+      core: {
+        convertFileSrc: (path) => path,
+        invoke: async (command, args) => {
+          calls.push([command, structuredClone(args)]);
+          switch (command) {
+            case "get_data": return structuredClone(state.data);
+            case "get_active_session": return { running: false };
+            case "extract_exe_icon": return state.extractIcon();
+            case "add_or_update_game": {
+              const game = structuredClone(args.game);
+              const index = state.data.games.findIndex((item) => item.id === game.id);
+              if (index < 0) state.data.games.push(game);
+              else {
+                if (!args.playtimeEdited) game.playtime_seconds = state.data.games[index].playtime_seconds;
+                state.data.games[index] = game;
+              }
+              return structuredClone(state.data);
+            }
+            default: throw new Error(`Unexpected command: ${command}`);
+          }
+        },
+      },
+      event: { listen: (name, fn) => { handlers[name] = fn; } },
+      dialog: { open: async () => state.selection },
+    } },
+  });
+  vm.runInContext(source, context, { filename: "main.js" });
+  await nextFrames(0);
+  return {
+    get, calls, state, alerts,
+    card: () => get("gamesGrid").children[0],
+    edit: () => get("gamesGrid").children[0].children[1].children[1].handlers.click(),
+    reload: async () => { handlers["library-updated"](); await nextFrames(70); },
+    save: () => get("saveGameBtn").handlers.click(),
+  };
+}
+
+test("reused cards edit the latest executable, arguments, directory and tracking path", async () => {
+  const app = await boot();
+  const card = app.card();
+  Object.assign(app.state.data.games[0], {
+    exe_path: "C:/new.exe", args: "--new", working_dir: "C:/new", tracked_exe_path: "C:/actual.exe",
+  });
+  await app.reload();
+  assert.equal(app.card(), card, "metadata-only updates may still reuse cards");
+  app.edit();
+  assert.equal(app.get("gameExe").value, "C:/new.exe");
+  assert.equal(app.get("gameArgs").value, "--new");
+  assert.equal(app.get("gameWorkDir").value, "C:/new");
+  assert.equal(app.get("gameTrackedExe").value, "C:/actual.exe");
+  await app.save();
+  assert.equal(app.state.data.games[0].exe_path, "C:/new.exe");
+  assert.equal(app.state.data.games[0].tracked_exe_path, "C:/actual.exe");
+});
+
+for (const [button, field] of [["browseRtssBtn", "setRtss"], ["browseAfterburnerBtn", "setAfterburner"]]) {
+  test(`${button} preserves the selection across a background refresh`, async () => {
+    const app = await boot();
+    await app.get(button).handlers.click();
+    await app.reload();
+    assert.equal(app.get(field).value, app.state.selection);
+  });
+}
+
+test("saving untouched playtime preserves a session finalized while the modal was open", async () => {
+  const app = await boot();
+  app.edit();
+  app.state.data.games[0].playtime_seconds += 600;
+  await app.reload();
+  app.get("gameName").value = "Renamed";
+  await app.save();
+  const [, args] = app.calls.find(([command]) => command === "add_or_update_game");
+  assert.equal(args.playtimeEdited, false);
+  assert.equal(app.state.data.games[0].playtime_seconds, 4200);
+  assert.equal(app.state.data.games[0].name, "Renamed");
+});
+
+test("an explicit playtime edit, including resetting to zero, is sent as intentional", async () => {
+  const app = await boot();
+  app.edit();
+  app.get("gamePlaytimeHours").value = "0";
+  await app.save();
+  const [, args] = app.calls.find(([command]) => command === "add_or_update_game");
+  assert.equal(args.playtimeEdited, true);
+  assert.equal(app.state.data.games[0].playtime_seconds, 0);
+});
+
+test("canceling during icon extraction cannot save values from a different modal", async () => {
+  const app = await boot();
+  let resolveIcon;
+  app.state.extractIcon = () => new Promise((resolve) => { resolveIcon = resolve; });
+  app.edit();
+  app.get("gameLogo").value = "";
+  const save = app.save();
+  app.get("cancelModalBtn").handlers.click();
+  app.get("addGameBtn").handlers.click();
+  app.get("gameName").value = "Different game";
+  resolveIcon("C:/icon.png");
+  await save;
+  assert.equal(app.calls.some(([command]) => command === "add_or_update_game"), false);
+  assert.equal(app.get("gameModal").classList.contains("hidden"), false);
+  assert.equal(app.get("gameName").value, "Different game");
+  assert.equal(app.get("saveGameBtn").disabled, false);
+});

@@ -197,6 +197,7 @@ pub fn parse_args(input: &str) -> Result<Vec<String>, String> {
 }
 
 #[cfg(target_os = "windows")]
+#[derive(Debug)]
 struct Handle(HANDLE);
 
 #[cfg(target_os = "windows")]
@@ -212,6 +213,7 @@ impl Drop for Handle {
 #[cfg(target_os = "windows")]
 unsafe impl Send for Handle {}
 
+#[derive(Debug)]
 pub struct ProcessWaitHandle {
     #[cfg(target_os = "windows")]
     handle: Handle,

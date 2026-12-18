@@ -1,5 +1,6 @@
 #[cfg(target_os = "windows")]
 mod gamepad;
+mod launch_plan;
 mod overlay;
 mod process_mgr;
 mod session_clock;
@@ -76,8 +77,7 @@ fn extract_exe_icon(app: AppHandle, exe_path: String) -> Result<String, String> 
         }
 
         let state = app.state::<AppState>();
-        let base_dir = state.data_path.parent().unwrap_or_else(|| Path::new("."));
-        let cache_dir = base_dir.join("icons_cache");
+        let cache_dir = &state.icon_cache_path;
         std::fs::create_dir_all(&cache_dir)
             .map_err(|e| format!("Could not create icons_cache: {e}"))?;
 
@@ -217,7 +217,11 @@ exit 1
 }
 
 #[tauri::command(async)]
-fn add_or_update_game(app: AppHandle, mut game: GameEntry) -> Result<LauncherData, String> {
+fn add_or_update_game(
+    app: AppHandle,
+    mut game: GameEntry,
+    playtime_edited: Option<bool>,
+) -> Result<LauncherData, String> {
     let pm = app.state::<ProcessManager>();
     let _lifecycle = pm.lifecycle.lock().map_err(|e| e.to_string())?;
     game.id = game.id.trim().to_string();
@@ -226,6 +230,7 @@ fn add_or_update_game(app: AppHandle, mut game: GameEntry) -> Result<LauncherDat
     game.logo_path = game.logo_path.trim().to_string();
     game.args = game.args.trim().to_string();
     game.working_dir = game.working_dir.trim().to_string();
+    game.tracked_exe_path = game.tracked_exe_path.trim().to_string();
     if game.name.is_empty() || game.exe_path.is_empty() {
         return Err("Game name and executable path are required.".to_string());
     }
@@ -235,8 +240,7 @@ fn add_or_update_game(app: AppHandle, mut game: GameEntry) -> Result<LauncherDat
 
     let snapshot = app.state::<AppState>().update(|data| {
         if let Some(existing) = data.games.iter_mut().find(|g| g.id == game.id) {
-            game.last_played = existing.last_played;
-            *existing = game.clone();
+            existing.apply_edit(game.clone(), playtime_edited.unwrap_or(false));
         } else {
             data.games.push(game.clone());
         }
@@ -453,7 +457,7 @@ fn show_bar_internal(app: &AppHandle) -> Result<(), String> {
         *state.prev_hwnd.lock().map_err(|e| e.to_string())? = foreground;
     }
 
-    pm.suspend_active_if_running()?;
+    pm.suspend_active_if_running(app)?;
     let show_result = (|| -> Result<(), String> {
         position_compact_bar(
             app,

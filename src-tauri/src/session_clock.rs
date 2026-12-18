@@ -56,10 +56,54 @@ impl SessionClock {
     }
 }
 
+/// Only unpaused time after a bootstrap exits consumes the handoff deadline.
+#[derive(Debug)]
+pub(crate) struct HandoffTimer {
+    previous_tick: Instant,
+    waited: Duration,
+}
+
+impl HandoffTimer {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            previous_tick: now,
+            waited: Duration::ZERO,
+        }
+    }
+
+    pub(crate) fn expired_at(
+        &mut self,
+        now: Instant,
+        exited: bool,
+        suspended: bool,
+        timeout: Duration,
+    ) -> bool {
+        if exited && !suspended {
+            self.waited = self
+                .waited
+                .saturating_add(now.saturating_duration_since(self.previous_tick));
+        }
+        self.previous_tick = now;
+        self.waited >= timeout
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::SessionClock;
+    use super::{HandoffTimer, SessionClock};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn handoff_deadline_does_not_expire_while_launcher_is_alive_or_overlay_is_open() {
+        let start = Instant::now();
+        let mut timer = HandoffTimer::new(start);
+        let timeout = Duration::from_secs(120);
+        assert!(!timer.expired_at(start + Duration::from_secs(300), false, false, timeout));
+        assert!(!timer.expired_at(start + Duration::from_secs(360), true, false, timeout));
+        assert!(!timer.expired_at(start + Duration::from_secs(900), true, true, timeout));
+        assert!(!timer.expired_at(start + Duration::from_secs(959), true, false, timeout));
+        assert!(timer.expired_at(start + Duration::from_secs(960), true, false, timeout));
+    }
 
     #[test]
     fn suspended_time_is_excluded_across_multiple_overlay_opens() {
