@@ -75,6 +75,9 @@ pub struct AppState {
     pub prev_hwnd: Mutex<isize>,
     pub osd_on: Mutex<bool>,
     pub settings_update: Mutex<()>,
+    /// Last (width, height, x, y) applied to the overlay window. Re-applying an
+    /// identical geometry makes Windows repaint the whole window for nothing.
+    pub bar_geometry: Mutex<Option<(u32, u32, i32, i32)>>,
 }
 
 impl AppState {
@@ -94,6 +97,7 @@ impl AppState {
             prev_hwnd: Mutex::new(0),
             osd_on: Mutex::new(true),
             settings_update: Mutex::new(()),
+            bar_geometry: Mutex::new(None),
         })
     }
 

@@ -5,13 +5,36 @@ const { listen } = window.__TAURI__.event;
 const dialog = window.__TAURI__.dialog;
 
 let appData = { games: [], settings: {} };
-let activeSession = { running: false, game_id: null, game_name: null, elapsed_seconds: 0 };
+const IDLE_SESSION = { running: false, game_id: null, game_name: null, elapsed_seconds: 0 };
+let activeSession = { ...IDLE_SESSION };
 let confirmKillArmed = false;
 let controllerIdx = 0;
 let loadGeneration = 0;
+let loadTimerId = null;
+let loadInFlight = false;
+let loadQueued = false;
+let gamesSignature = null;
+let cardEls = [];
+let lastFocusedCard = null;
+let lastScrolledIdx = -1;
+let settingsDirty = false;
+let lastAlertMessage = null;
+let lastAlertAt = 0;
+
+// Same guard as the overlay: a null payload must not break every later render.
+function keepSession(next) {
+  if (next && typeof next === "object") activeSession = next;
+  return activeSession;
+}
 
 function reportError(err) {
   console.error(err);
+  // Collapse a burst of identical failures into one dialog.
+  const message = String(err);
+  const now = Date.now();
+  if (message === lastAlertMessage && now - lastAlertAt < 3000) return;
+  lastAlertMessage = message;
+  lastAlertAt = now;
   alert(err);
 }
 
@@ -45,9 +68,9 @@ document.getElementById("quickSoundBtn").addEventListener("click", async () => {
   try {
     appData.settings = await invoke("save_settings", { settings: updated });
     updateQuickSoundBtn();
-    renderSettings();
+    document.getElementById("setMuted").checked = !!appData.settings.ui_muted;
   } catch (err) {
-    alert(err);
+    reportError(err);
   }
 });
 
@@ -73,29 +96,49 @@ document.getElementById("bannerKillBtn").addEventListener("click", async () => {
     return;
   }
   try {
-    activeSession = await invoke("force_kill_game");
+    keepSession(await invoke("force_kill_game"));
   } catch (err) {
-    alert(err);
+    reportError(err);
   }
   confirmKillArmed = false;
   await loadAll();
 });
 
 function applyCardFocus() {
-  const cards = Array.from(document.querySelectorAll(".game-card"));
-  cards.forEach((c, idx) => {
-    if (idx === controllerIdx) {
-      c.classList.add("card-focused");
-      c.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    } else {
-      c.classList.remove("card-focused");
+  if (lastFocusedCard && lastFocusedCard !== cardEls[controllerIdx]) {
+    lastFocusedCard.classList.remove("card-focused");
+  }
+  const card = cardEls[controllerIdx];
+  lastFocusedCard = card || null;
+  if (card) {
+    card.classList.add("card-focused");
+    if (lastScrolledIdx !== controllerIdx) {
+      lastScrolledIdx = controllerIdx;
+      card.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
-  });
+  }
+}
+
+function gamesFingerprint() {
+  return (appData.games || [])
+    .map((g) => `${g.id}\u0000${g.name}\u0000${g.logo_path}\u0000${g.playtime_seconds}`)
+    .join("\u0001");
 }
 
 function renderGames() {
   const grid = document.getElementById("gamesGrid");
+
+  // Rebuilding the grid re-decodes every logo. Skip it when nothing changed
+  // (session-only updates fire loadAll too).
+  const signature = gamesFingerprint();
+  if (signature === gamesSignature && cardEls.length === (appData.games || []).length) {
+    return;
+  }
+  gamesSignature = signature;
+  lastFocusedCard = null;
+  lastScrolledIdx = -1;
   grid.innerHTML = "";
+  cardEls = [];
 
   if (!appData.games || appData.games.length === 0) {
     grid.innerHTML = `
@@ -155,7 +198,7 @@ function renderGames() {
       if (launchBtn.disabled) return;
       launchBtn.disabled = true;
       try {
-        activeSession = await invoke("launch_game", { gameId: game.id });
+        keepSession(await invoke("launch_game", { gameId: game.id }));
         renderBanner();
       } catch (err) {
         reportError(err);
@@ -196,11 +239,15 @@ function renderGames() {
       applyCardFocus();
     });
     grid.appendChild(card);
+    cardEls.push(card);
   });
 }
 
 function renderSettings() {
   const s = appData.settings || {};
+  updateQuickSoundBtn();
+  // Never overwrite values the user is currently editing.
+  if (settingsDirty) return;
   document.getElementById("setAutoStart").checked = !!s.auto_start;
   document.getElementById("set24h").checked = !!s.use_24h_clock;
   document.getElementById("setMuted").checked = !!s.ui_muted;
@@ -209,7 +256,15 @@ function renderSettings() {
   document.getElementById("volumeLabel").textContent = `${volPct}%`;
   document.getElementById("setAfterburner").value = s.afterburner_path || "";
   document.getElementById("setRtss").value = s.rtss_path || "";
-  updateQuickSoundBtn();
+}
+
+for (const id of ["setAutoStart", "set24h", "setMuted", "setVolume", "setAfterburner", "setRtss"]) {
+  const el = document.getElementById(id);
+  if (!el) continue;
+  const markDirty = () => {
+    settingsDirty = true;
+  };
+  el.addEventListener(el.type === "checkbox" ? "change" : "input", markDirty);
 }
 
 document.getElementById("setVolume").addEventListener("input", (e) => {
@@ -246,6 +301,7 @@ document.getElementById("saveSettingsBtn").addEventListener("click", async () =>
   };
   try {
     appData.settings = await invoke("save_settings", { settings });
+    settingsDirty = false;
     updateQuickSoundBtn();
     const msg = document.getElementById("saveMsg");
     msg.textContent = "Saved!";
@@ -253,7 +309,7 @@ document.getElementById("saveSettingsBtn").addEventListener("click", async () =>
       msg.textContent = "";
     }, 2200);
   } catch (err) {
-    alert(err);
+    reportError(err);
   }
 });
 
@@ -353,17 +409,46 @@ document.getElementById("saveGameBtn").addEventListener("click", async () => {
 });
 
 async function loadAll() {
+  if (loadInFlight) {
+    loadQueued = true;
+    return;
+  }
+  loadInFlight = true;
   const generation = ++loadGeneration;
-  const [data, session] = await Promise.all([
-    invoke("get_data"),
-    invoke("get_active_session"),
-  ]);
-  if (generation !== loadGeneration) return;
-  appData = data;
-  activeSession = session;
-  renderGames();
-  renderSettings();
-  renderBanner();
+  let fetched = false;
+  try {
+    const [data, session] = await Promise.all([
+      invoke("get_data"),
+      invoke("get_active_session"),
+    ]);
+    if (generation === loadGeneration) {
+      if (data && Array.isArray(data.games)) appData = data;
+      keepSession(session);
+      fetched = true;
+    }
+  } catch (err) {
+    reportError(err);
+  } finally {
+    loadInFlight = false;
+  }
+  if (fetched) {
+    renderGames();
+    renderSettings();
+    renderBanner();
+  }
+  if (loadQueued) {
+    loadQueued = false;
+    await loadAll();
+  }
+}
+
+// Event bursts collapse into one reload instead of several overlapping ones.
+function scheduleLoad() {
+  if (loadTimerId !== null) return;
+  loadTimerId = setTimeout(() => {
+    loadTimerId = null;
+    loadAll().catch(reportError);
+  }, 40);
 }
 
 /* Controller navigation in Main Launcher Window */
@@ -381,7 +466,7 @@ listen("main-select", async () => {
   const game = (appData.games || [])[controllerIdx];
   if (!game) return;
   try {
-    activeSession = await invoke("launch_game", { gameId: game.id });
+    keepSession(await invoke("launch_game", { gameId: game.id }));
     renderBanner();
   } catch (err) {
     reportError(err);
@@ -400,11 +485,11 @@ listen("main-close", async () => {
   }
 });
 
-listen("library-updated", () => loadAll().catch(reportError));
+listen("library-updated", () => scheduleLoad());
 listen("game-state-changed", (e) => {
-  activeSession = e.payload || { running: false };
+  keepSession(e.payload);
   renderBanner();
-  loadAll().catch(reportError);
+  scheduleLoad();
 });
 listen("app-error", (e) => reportError(e.payload));
 

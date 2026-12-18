@@ -413,8 +413,21 @@ fn position_compact_bar(
             let bar_h = (logical_h * scale) as u32;
             let x = m_pos.x + ((m_size.width as i32) - (bar_w as i32)) / 2;
             let y = m_pos.y + (10.0 * scale) as i32;
-            let _ = bar.set_size(PhysicalSize::new(bar_w, bar_h));
-            let _ = bar.set_position(PhysicalPosition::new(x, y));
+
+            // Skip the Win32 resize/move (and the repaint it forces) when the
+            // geometry is already correct.
+            let target = (bar_w, bar_h, x, y);
+            let state = app.state::<AppState>();
+            if let Ok(geometry) = state.bar_geometry.lock() {
+                if *geometry == Some(target) {
+                    return;
+                }
+            }
+            let resized = bar.set_size(PhysicalSize::new(bar_w, bar_h));
+            let moved = bar.set_position(PhysicalPosition::new(x, y));
+            if let Ok(mut geometry) = state.bar_geometry.lock() {
+                *geometry = (resized.is_ok() && moved.is_ok()).then_some(target);
+            }
         }
     }
 }
@@ -517,7 +530,28 @@ fn hide_bar_internal(app: &AppHandle, restore_focus: bool) -> Result<(), String>
             windows_ops::restore_foreground_hwnd(previous);
         }
     }
-    resume_result?;
+    if let Err(resume_error) = resume_result {
+        // The window is already hidden but the game was never resumed. Put the
+        // bar back on screen and report it as visible again, otherwise the bar
+        // stays logically open (frontend keeps its "open" state) while hidden.
+        let mut shown_again = false;
+        if let Some(bar) = app.get_webview_window("bar") {
+            #[cfg(target_os = "windows")]
+            if let Ok(hwnd) = bar.hwnd() {
+                windows_ops::show_bar_and_focus(hwnd.0 as isize);
+                shown_again = true;
+            }
+            if !shown_again {
+                shown_again = bar.show().is_ok();
+            }
+        }
+        if shown_again {
+            if let Ok(mut visible) = state.bar_visible.lock() {
+                *visible = true;
+            }
+        }
+        return Err(resume_error);
+    }
     Ok(())
 }
 

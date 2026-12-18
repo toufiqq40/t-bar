@@ -431,49 +431,60 @@ pub fn detect_and_attach_running_game(app: &AppHandle) -> Result<(), String> {
     }
 
     let data = data_snapshot(app)?;
-    for game in &data.games {
-        let path = Path::new(&game.exe_path);
-        if !path.is_file() {
-            continue;
-        }
-        let Some(identity) = windows_ops::find_process_by_path(path)? else {
-            continue;
-        };
-        let Some(wait_handle) = ProcessWaitHandle::open(identity)? else {
-            continue;
-        };
-
-        mark_played(app, &game.id)?;
-        let session_id = pm.next_session_id();
-        let info = ActiveSessionInfo {
-            running: true,
-            game_id: Some(game.id.clone()),
-            game_name: Some(game.name.clone()),
-            pid: Some(identity.pid),
-            elapsed_seconds: 0,
-        };
-        *pm.current.lock().map_err(|e| e.to_string())? = Some(RunningGame {
-            session_id,
-            game_id: game.id.clone(),
-            game_name: game.name.clone(),
-            identity,
-            exited: false,
-            clock: SessionClock::new(Instant::now()),
-        });
-        ensure_overlay_tools(app, &data.settings);
-        let _ = app.emit("game-state-changed", info);
-
-        let pid = identity.pid;
-        let app_clone = app.clone();
-        thread::spawn(move || match wait_handle.wait(Duration::MAX) {
-            Ok(true) => finalize_with_retry(&app_clone, session_id),
-            Ok(false) => emit_error(&app_clone, "The game wait unexpectedly timed out."),
-            Err(e) => emit_error(
-                &app_clone,
-                format!("Lost track of attached game process {pid}: {e}."),
-            ),
-        });
+    // One process snapshot for the whole library instead of one per game.
+    // Games whose executable is missing are skipped, so keep their library
+    // index alongside the path to map the match back to the right game.
+    let candidates: Vec<(usize, PathBuf)> = data
+        .games
+        .iter()
+        .enumerate()
+        .map(|(index, game)| (index, PathBuf::from(&game.exe_path)))
+        .filter(|(_, path)| path.is_file())
+        .collect();
+    if candidates.is_empty() {
         return Ok(());
     }
+    let paths: Vec<PathBuf> = candidates.iter().map(|(_, path)| path.clone()).collect();
+    let Some((slot, identity)) = windows_ops::find_process_among_paths(&paths)? else {
+        return Ok(());
+    };
+    let Some((game_index, _)) = candidates.get(slot) else {
+        return Ok(());
+    };
+    let game = &data.games[*game_index];
+    let Some(wait_handle) = ProcessWaitHandle::open(identity)? else {
+        return Ok(());
+    };
+
+    mark_played(app, &game.id)?;
+    let session_id = pm.next_session_id();
+    let info = ActiveSessionInfo {
+        running: true,
+        game_id: Some(game.id.clone()),
+        game_name: Some(game.name.clone()),
+        pid: Some(identity.pid),
+        elapsed_seconds: 0,
+    };
+    *pm.current.lock().map_err(|e| e.to_string())? = Some(RunningGame {
+        session_id,
+        game_id: game.id.clone(),
+        game_name: game.name.clone(),
+        identity,
+        exited: false,
+        clock: SessionClock::new(Instant::now()),
+    });
+    ensure_overlay_tools(app, &data.settings);
+    let _ = app.emit("game-state-changed", info);
+
+    let pid = identity.pid;
+    let app_clone = app.clone();
+    thread::spawn(move || match wait_handle.wait(Duration::MAX) {
+        Ok(true) => finalize_with_retry(&app_clone, session_id),
+        Ok(false) => emit_error(&app_clone, "The game wait unexpectedly timed out."),
+        Err(e) => emit_error(
+            &app_clone,
+            format!("Lost track of attached game process {pid}: {e}."),
+        ),
+    });
     Ok(())
 }

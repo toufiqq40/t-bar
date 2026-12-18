@@ -15,6 +15,17 @@ const shell = document.getElementById("barShell");
 const islandSurface = document.querySelector(".bar-surface");
 const normalView = document.getElementById("normalView");
 const confirmView = document.getElementById("confirmView");
+// Cached once: getElementById in a 1s tick is pure waste.
+const statusDateEl = document.getElementById("statusDate");
+const statusTimeEl = document.getElementById("statusTime");
+const sessionTimerEl = document.getElementById("sessionTimer");
+const gamesStripEl = document.getElementById("gamesStrip");
+const actionsStripEl = document.getElementById("actionsStrip");
+const pillOsdEl = document.getElementById("pillOsd");
+const pillExitToolsEl = document.getElementById("pillExitTools");
+const pillKillEl = document.getElementById("pillKill");
+const osdDotEl = document.getElementById("osdDot");
+const osdLabelEl = document.getElementById("osdLabel");
 
 let appData = {
   games: [],
@@ -25,7 +36,8 @@ let appData = {
   },
 };
 
-let activeSession = { running: false, game_id: null, game_name: null, elapsed_seconds: 0 };
+const IDLE_SESSION = { running: false, game_id: null, game_name: null, elapsed_seconds: 0 };
+let activeSession = { ...IDLE_SESSION };
 let overlayStatus = { rtss_running: false, owned_running: false };
 let osdOn = true;
 let refreshGeneration = 0;
@@ -40,20 +52,55 @@ let focusIndex = 0;
 const zoneFocusIndices = { games: 0, actions: 0 };
 let confirmReturnFocus = null;
 let navItems = [];
+let cachedGameItems = [];
+let cachedActionItems = [];
+let lastFocusedEl = null;
 let statusTimerId = null;
 let audioCtx = null;
+let audioIdleTimerId = null;
 let isClosing = false;
-let iconBust = Date.now();
 let barOpenGeneration = 0;
+// Last-rendered status strings: skip Intl formatting + DOM writes when unchanged.
+let lastStatusDate = null;
+let lastStatusTime = null;
+let lastSessionTimer = null;
+// Last bar_resize params: skip the IPC + window move when nothing changed.
+let lastBarSizeKey = null;
+// Refresh coalescing: one in-flight refresh + one queued follow-up.
+let refreshInFlight = false;
+let refreshQueued = false;
+let refreshTimerId = null;
 let islandMetrics = islandScale(520, 196);
 let islandProgress = 0;
 let islandFrameId = null;
 let islandAnimationVersion = 0;
 let islandCancel = null;
 
+// A malformed or missing payload must never poison the overlay: everything
+// downstream reads `activeSession.running` on every tick.
+function keepSession(next) {
+  if (next && typeof next === "object") activeSession = next;
+  return activeSession;
+}
+
+let lastAlertMessage = null;
+let lastAlertAt = 0;
+
 function reportError(err) {
   console.error(err);
+  // Collapse a burst of identical failures into one dialog so a repeated
+  // controller action cannot stack modals on top of the overlay.
+  const message = String(err);
+  const now = Date.now();
+  if (message === lastAlertMessage && now - lastAlertAt < 3000) return;
+  lastAlertMessage = message;
+  lastAlertAt = now;
   alert(err);
+}
+
+// Background refresh/size failures must never block the overlay with alert().
+function reportBackgroundError(err) {
+  console.error(err);
 }
 
 function playCue(type) {
@@ -68,11 +115,21 @@ function playCue(type) {
       audioCtx.resume().catch((err) => console.warn("Could not resume navigation audio.", err));
     }
 
+    // Let the audio thread sleep between cues instead of staying awake forever.
+    if (audioIdleTimerId !== null) {
+      clearTimeout(audioIdleTimerId);
+      audioIdleTimerId = null;
+    }
+
     const now = audioCtx.currentTime;
     const osc = audioCtx.createOscillator();
     const gain = audioCtx.createGain();
     osc.connect(gain);
     gain.connect(audioCtx.destination);
+    osc.onended = () => {
+      osc.disconnect();
+      gain.disconnect();
+    };
 
     if (type === "open") {
       osc.type = "sine";
@@ -116,6 +173,12 @@ function playCue(type) {
       osc.start(now);
       osc.stop(now + 0.22);
     }
+    audioIdleTimerId = setTimeout(() => {
+      audioIdleTimerId = null;
+      if (audioCtx && audioCtx.state === "running") {
+        audioCtx.suspend().catch(() => {});
+      }
+    }, 600);
   } catch (_) {
     // Sound is optional and must never interfere with controller or mouse navigation.
   }
@@ -219,86 +282,111 @@ function syncBarSize() {
   const showExitTools = !!overlayStatus.owned_running;
   const showKill = !!activeSession.running;
   const modalOpen = !!confirmState;
+  const key = `${count}|${showOsd}|${showExitTools}|${showKill}|${modalOpen}`;
+  if (key === lastBarSizeKey) return;
+  lastBarSizeKey = key;
   invoke("bar_resize", {
     gameCount: count,
     showOsd,
     showExitTools,
     showKill,
     modalOpen,
-  }).catch(reportError);
+  }).catch((err) => {
+    lastBarSizeKey = null;
+    reportBackgroundError(err);
+  });
 }
 
 function updateStatusStrip() {
   const now = new Date();
-  document.getElementById("statusDate").textContent = now.toLocaleDateString(undefined, {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-  });
-  document.getElementById("statusTime").textContent = now.toLocaleTimeString(undefined, {
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: !appData.settings?.use_24h_clock,
-  });
+  // The clock only shows HH:MM, so the expensive Intl formatting runs at most
+  // once per minute instead of once per second.
+  const use24h = !!appData.settings?.use_24h_clock;
+  const minuteKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${now.getHours()}-${now.getMinutes()}-${use24h}`;
+  if (minuteKey !== lastStatusTime) {
+    lastStatusTime = minuteKey;
+    const dateText = now.toLocaleDateString(undefined, {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+    });
+    if (dateText !== lastStatusDate) {
+      lastStatusDate = dateText;
+      statusDateEl.textContent = dateText;
+    }
+    statusTimeEl.textContent = now.toLocaleTimeString(undefined, {
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: !use24h,
+    });
+  }
 
-  const timerEl = document.getElementById("sessionTimer");
-  if (activeSession.running) {
-    timerEl.textContent = formatTimerHMS(activeSession.elapsed_seconds);
-    timerEl.className = "session-badge active";
-  } else {
-    timerEl.textContent = "Idle";
-    timerEl.className = "session-badge idle";
+  const timerText = activeSession.running
+    ? formatTimerHMS(activeSession.elapsed_seconds)
+    : "Idle";
+  if (timerText !== lastSessionTimer) {
+    lastSessionTimer = timerText;
+    sessionTimerEl.textContent = timerText;
+    sessionTimerEl.className = activeSession.running
+      ? "session-badge active"
+      : "session-badge idle";
   }
 }
 
 function updateActionPills() {
-  const actionsStrip = document.getElementById("actionsStrip");
-  const pillOsd = document.getElementById("pillOsd");
-  const pillExitTools = document.getElementById("pillExitTools");
-  const pillKill = document.getElementById("pillKill");
   const showOsd = !!overlayStatus.rtss_running;
   const showExitTools = !!overlayStatus.owned_running;
   const showKill = !!activeSession.running;
 
-  document.getElementById("osdDot").className = `pill-dot ${osdOn ? "on" : "off"}`;
-  document.getElementById("osdLabel").textContent = osdOn ? "OSD: ON" : "OSD: OFF";
-  pillOsd.classList.toggle("hidden", !showOsd);
-  pillExitTools.classList.toggle("hidden", !showExitTools);
-  pillKill.classList.toggle("hidden", !showKill);
-  actionsStrip.classList.toggle("hidden", !(showOsd || showExitTools || showKill));
+  osdDotEl.className = `pill-dot ${osdOn ? "on" : "off"}`;
+  osdLabelEl.textContent = osdOn ? "OSD: ON" : "OSD: OFF";
+  pillOsdEl.classList.toggle("hidden", !showOsd);
+  pillExitToolsEl.classList.toggle("hidden", !showExitTools);
+  pillKillEl.classList.toggle("hidden", !showKill);
+  actionsStripEl.classList.toggle("hidden", !(showOsd || showExitTools || showKill));
 }
 
-function renderGames() {
-  const strip = document.getElementById("gamesStrip");
-  strip.innerHTML = "";
+// Tiles are reused by game id across refreshes: no DOM rebuild, no image
+// reload, no layout thrash when only playtime or the running flag changed.
+const tileByGameId = new Map();
 
-  const recentGames = getSortedRecentGames();
-  if (recentGames.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "empty-games";
-    empty.textContent = "No games yet";
-    strip.appendChild(empty);
-    return;
-  }
+function buildTile(game) {
+  const tile = document.createElement("button");
+  tile.className = "game-tile nav-item";
+  tile.dataset.action = "launch";
+  tile.dataset.gameId = game.id;
 
-  for (const game of recentGames) {
-    const tile = document.createElement("button");
-    tile.className = "game-tile nav-item";
-    tile.dataset.action = "launch";
-    tile.dataset.gameId = game.id;
+  const logoBox = document.createElement("div");
+  logoBox.className = "logo-box";
+
+  const pt = document.createElement("div");
+  pt.className = "playtime";
+
+  tile.appendChild(logoBox);
+  tile.appendChild(pt);
+  tile.addEventListener("click", () => activateItem(tile));
+  return tile;
+}
+
+function syncTile(tile, game) {
+  if (tile.dataset.gameName !== game.name) {
     tile.dataset.gameName = game.name;
     tile.title = game.name;
+  }
 
-    if (activeSession.running && activeSession.game_id === game.id) {
-      tile.classList.add("running-now");
-    }
+  const runningNow = activeSession.running && activeSession.game_id === game.id;
+  if (tile.classList.contains("running-now") !== runningNow) {
+    tile.classList.toggle("running-now", runningNow);
+  }
 
-    const logoBox = document.createElement("div");
-    logoBox.className = "logo-box";
-
-    if (game.logo_path && game.logo_path.trim() !== "") {
+  const logoBox = tile.firstChild;
+  const logoPath = game.logo_path || "";
+  if (tile.dataset.logoPath !== logoPath) {
+    tile.dataset.logoPath = logoPath;
+    logoBox.textContent = "";
+    if (logoPath.trim() !== "") {
       const img = document.createElement("img");
-      img.src = `${convertFileSrc(game.logo_path)}?v=${iconBust}`;
+      img.src = convertFileSrc(logoPath);
       img.alt = game.name;
       img.onerror = () => {
         logoBox.textContent = (game.name || "G").trim().charAt(0).toUpperCase();
@@ -307,15 +395,48 @@ function renderGames() {
     } else {
       logoBox.textContent = (game.name || "G").trim().charAt(0).toUpperCase();
     }
+  }
 
-    const pt = document.createElement("div");
-    pt.className = "playtime";
-    pt.textContent = formatHours(game.playtime_seconds);
+  const pt = tile.lastChild;
+  const hoursText = formatHours(game.playtime_seconds);
+  if (pt.textContent !== hoursText) pt.textContent = hoursText;
+}
 
-    tile.appendChild(logoBox);
-    tile.appendChild(pt);
-    tile.addEventListener("click", () => activateItem(tile));
+function renderGames() {
+  const strip = gamesStripEl;
+  const recentGames = getSortedRecentGames();
+
+  if (recentGames.length === 0) {
+    for (const tile of tileByGameId.values()) tile.remove();
+    tileByGameId.clear();
+    if (!strip.querySelector(".empty-games")) {
+      const empty = document.createElement("div");
+      empty.className = "empty-games";
+      empty.textContent = "No games yet";
+      strip.appendChild(empty);
+    }
+    return;
+  }
+
+  strip.querySelector(".empty-games")?.remove();
+
+  const seen = new Set();
+  for (const game of recentGames) {
+    seen.add(game.id);
+    let tile = tileByGameId.get(game.id);
+    if (!tile) {
+      tile = buildTile(game);
+      tileByGameId.set(game.id, tile);
+    }
+    syncTile(tile, game);
+    // appendChild moves an existing node into place without recreating it.
     strip.appendChild(tile);
+  }
+  for (const [id, tile] of tileByGameId) {
+    if (!seen.has(id)) {
+      tile.remove();
+      tileByGameId.delete(id);
+    }
   }
 }
 
@@ -362,21 +483,29 @@ function closeConfirmCard() {
 }
 
 function gameNavItems() {
-  return Array.from(document.querySelectorAll("#gamesStrip .game-tile.nav-item"));
+  return cachedGameItems;
 }
 
 function actionNavItems() {
-  return Array.from(document.querySelectorAll("#actionsStrip .nav-item")).filter(
+  return cachedActionItems;
+}
+
+// Refresh the cached item lists. Only called when games/actions/confirm
+// change, never on a navigation tick.
+function syncNavCache() {
+  cachedGameItems = Array.from(gamesStripEl.querySelectorAll(".game-tile.nav-item"));
+  cachedActionItems = Array.from(actionsStripEl.querySelectorAll(".nav-item")).filter(
     (el) => !el.classList.contains("hidden")
   );
 }
 
 function rebuildNav() {
+  syncNavCache();
   if (confirmState) {
     navItems = Array.from(document.querySelectorAll(".confirm-nav"));
   } else {
-    const games = gameNavItems();
-    const actions = actionNavItems();
+    const games = cachedGameItems;
+    const actions = cachedActionItems;
     if (focusZone === "games" && games.length === 0 && actions.length > 0) {
       focusZone = "actions";
     } else if (focusZone === "actions" && actions.length === 0 && games.length > 0) {
@@ -395,15 +524,25 @@ function rebuildNav() {
 }
 
 function applyFocusVisual() {
-  document.querySelectorAll(".nav-item, .confirm-nav").forEach((el) => el.classList.remove("focused"));
+  if (lastFocusedEl && lastFocusedEl !== navItems[focusIndex]) {
+    lastFocusedEl.classList.remove("focused");
+  }
   if (!confirmState && (focusZone === "games" || focusZone === "actions")) {
     zoneFocusIndices[focusZone] = focusIndex;
   }
   const current = navItems[focusIndex];
+  lastFocusedEl = current || null;
   if (current) {
     current.classList.add("focused");
     // Do not compete with the island transform with a second scroll animation.
-    current.scrollIntoView({ behavior: "auto", inline: "center", block: "nearest" });
+    // Skip the scroll entirely when the tile is already fully visible.
+    if (current.classList.contains("game-tile")) {
+      const stripRect = gamesStripEl.getBoundingClientRect();
+      const rect = current.getBoundingClientRect();
+      if (rect.left < stripRect.left || rect.right > stripRect.right) {
+        current.scrollIntoView({ behavior: "auto", inline: "center", block: "nearest" });
+      }
+    }
   }
   if (confirmState?.mode === "kill") {
     shell.classList.toggle("danger-mode", current?.dataset.action === "confirm-yes");
@@ -492,7 +631,7 @@ async function activateItem(el) {
 
     playCue("select");
     try {
-      activeSession = await invoke("launch_game", { gameId: clickedId });
+      keepSession(await invoke("launch_game", { gameId: clickedId }));
       stopStatusClock();
       barOpenGeneration += 1;
       isClosing = false;
@@ -512,7 +651,8 @@ async function activateItem(el) {
   } else if (action === "exit-tools") {
     playCue("kill");
     try {
-      overlayStatus = await invoke("exit_overlay_tools");
+      const nextStatus = await invoke("exit_overlay_tools");
+      if (nextStatus) overlayStatus = nextStatus;
       updateActionPills();
       syncBarSize();
       rebuildNav();
@@ -533,14 +673,14 @@ async function activateItem(el) {
 
     if (stateObj.mode === "kill") {
       try {
-        activeSession = await invoke("force_kill_game");
+        keepSession(await invoke("force_kill_game"));
       } catch (err) {
         reportError(err);
       }
       await refreshAll();
     } else if (stateObj.mode === "switch") {
       try {
-        activeSession = await invoke("switch_game", { gameId: stateObj.targetGameId });
+        keepSession(await invoke("switch_game", { gameId: stateObj.targetGameId }));
         stopStatusClock();
         barOpenGeneration += 1;
         isClosing = false;
@@ -554,32 +694,57 @@ async function activateItem(el) {
 }
 
 async function refreshAll() {
+  if (refreshInFlight) {
+    refreshQueued = true;
+    return;
+  }
+  refreshInFlight = true;
   const generation = ++refreshGeneration;
+  let fetched = false;
   try {
     const [data, session, overlay, osdState] = await Promise.all([
       invoke("get_data"),
       invoke("get_active_session"),
       invoke("get_overlay_status").catch((err) => {
-        reportError(err);
+        reportBackgroundError(err);
         return overlayStatus;
       }),
       invoke("get_osd_state"),
     ]);
-    if (generation !== refreshGeneration) return;
-    appData = data;
-    activeSession = session;
-    overlayStatus = overlay;
-    osdOn = osdState;
-    iconBust = Date.now();
+    if (generation === refreshGeneration) {
+      // Ignore a failed/empty payload instead of storing it.
+      if (data && Array.isArray(data.games)) appData = data;
+      if (overlay && typeof overlay === "object") overlayStatus = overlay;
+      if (typeof osdState === "boolean") osdOn = osdState;
+      keepSession(session);
+      fetched = true;
+    }
   } catch (err) {
-    reportError(err);
-    return;
+    reportBackgroundError(err);
+  } finally {
+    refreshInFlight = false;
   }
-  renderGames();
-  updateActionPills();
-  updateStatusStrip();
-  if (!confirmState) syncBarSize();
-  rebuildNav();
+  if (fetched) {
+    renderGames();
+    updateActionPills();
+    updateStatusStrip();
+    if (!confirmState) syncBarSize();
+    rebuildNav();
+  }
+  if (refreshQueued) {
+    refreshQueued = false;
+    refreshAll();
+  }
+}
+
+// Backend event bursts (game-state-changed + library-updated fire together)
+// collapse into a single refresh instead of two overlapping ones.
+function scheduleRefresh() {
+  if (refreshTimerId !== null) return;
+  refreshTimerId = setTimeout(() => {
+    refreshTimerId = null;
+    refreshAll();
+  }, 40);
 }
 
 function startStatusClock() {
@@ -587,21 +752,26 @@ function startStatusClock() {
   const generation = statusGeneration;
   statusPollInFlight = false;
   updateStatusStrip();
+  // The game is suspended while the bar is open, so elapsed time is frozen
+  // and the backend already pushes game-state-changed on exit. A 5s liveness
+  // poll is plenty; the clock itself is pure local work gated on change.
+  let ticks = 0;
   statusTimerId = setInterval(async () => {
-    if (statusPollInFlight) return;
+    if (generation !== statusGeneration) return;
+    updateStatusStrip();
+    ticks += 1;
+    if (ticks % 5 !== 0 || !activeSession.running || statusPollInFlight) return;
     statusPollInFlight = true;
     try {
-      if (activeSession.running) {
-        const session = await invoke("get_active_session");
-        if (generation !== statusGeneration) return;
-        activeSession = session;
-      }
+      const session = await invoke("get_active_session");
+      if (generation !== statusGeneration) return;
+      keepSession(session);
+      updateStatusStrip();
     } catch (err) {
       console.error(err);
     } finally {
       if (generation === statusGeneration) statusPollInFlight = false;
     }
-    if (generation === statusGeneration) updateStatusStrip();
   }, 1000);
 }
 
@@ -709,26 +879,34 @@ listen("bar-close", () => closeBar());
 listen("bar-nav", (e) => navigateBar("horizontal", Number(e.payload) || 0));
 listen("bar-nav-y", (e) => navigateBar("vertical", Number(e.payload) || 0));
 listen("bar-select", () => activateItem(navItems[focusIndex]));
-listen("library-updated", () => refreshAll());
+// One debounced refresh renders everything once, however many events fired.
+listen("library-updated", () => scheduleRefresh());
 listen("game-state-changed", (e) => {
-  if (e.payload) activeSession = e.payload;
-  renderGames();
-  updateActionPills();
-  updateStatusStrip();
-  if (!confirmState) syncBarSize();
-  rebuildNav();
-  refreshAll();
+  keepSession(e.payload);
+  scheduleRefresh();
 });
 listen("overlay-status-changed", (e) => {
-  overlayStatus = e.payload;
-  updateActionPills();
-  if (!confirmState) syncBarSize();
-  rebuildNav();
-  refreshAll();
+  if (e.payload && typeof e.payload === "object") overlayStatus = e.payload;
+  scheduleRefresh();
 });
 listen("app-error", (e) => console.error(e.payload));
 
-window.addEventListener("resize", syncIslandMetrics);
+// A clicked button keeps DOM focus in WebView2, which would make the next
+// Space/Enter fire both the native click and the keydown handler below.
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (btn) btn.blur();
+});
+
+// Resize fires continuously while dragging; coalesce into one rAF sync.
+let resizeFrameId = null;
+window.addEventListener("resize", () => {
+  if (resizeFrameId !== null) return;
+  resizeFrameId = requestAnimationFrame(() => {
+    resizeFrameId = null;
+    syncIslandMetrics();
+  });
+});
 syncIslandMetrics();
 refreshAll();
 

@@ -337,11 +337,19 @@ pub fn find_process_by_name(target_name: &str) -> Result<Option<ProcessIdentity>
     }
 }
 
+/// Normalises an already-resolved absolute path. Windows returns canonical
+/// paths from the process API and canonicalize() is idempotent, so this avoids
+/// a filesystem round-trip on every comparison in the scan loops.
+#[cfg(target_os = "windows")]
+fn resolved_path_key(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    text.strip_prefix("\\\\?\\").unwrap_or(&text).to_lowercase()
+}
+
 #[cfg(target_os = "windows")]
 fn path_key(path: &Path) -> String {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = resolved.to_string_lossy();
-    text.strip_prefix("\\\\?\\").unwrap_or(&text).to_lowercase()
+    resolved_path_key(&resolved)
 }
 
 #[cfg(target_os = "windows")]
@@ -380,7 +388,7 @@ pub fn process_matches(identity: ProcessIdentity, path: &Path) -> Result<bool, S
         let Some((actual, started)) = process_details(identity.pid)? else {
             return Ok(false);
         };
-        Ok(started == identity.creation_time && path_key(&actual) == path_key(path))
+        Ok(started == identity.creation_time && resolved_path_key(&actual) == path_key(path))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -395,7 +403,7 @@ pub fn find_process_by_path(path: &Path) -> Result<Option<ProcessIdentity>, Stri
     {
         let resolved = std::fs::canonicalize(path)
             .map_err(|e| format!("Could not resolve {}: {e}", path.display()))?;
-        let target_key = path_key(&resolved);
+        let target_key = resolved_path_key(&resolved);
         let Some(target_name) = resolved.file_name().and_then(|n| n.to_str()) else {
             return Ok(None);
         };
@@ -410,7 +418,7 @@ pub fn find_process_by_path(path: &Path) -> Result<Option<ProcessIdentity>, Stri
             let Some((actual, started)) = process_details(pid)? else {
                 return Ok(true);
             };
-            if path_key(&actual) == target_key {
+            if resolved_path_key(&actual) == target_key {
                 found = Some(ProcessIdentity {
                     pid,
                     creation_time: started,
@@ -424,6 +432,64 @@ pub fn find_process_by_path(path: &Path) -> Result<Option<ProcessIdentity>, Stri
     #[cfg(not(target_os = "windows"))]
     {
         let _ = path;
+        Ok(None)
+    }
+}
+
+/// Finds the first running process matching any of `paths` with a single
+/// process snapshot. Returns the index of the matched path.
+pub fn find_process_among_paths(
+    paths: &[PathBuf],
+) -> Result<Option<(usize, ProcessIdentity)>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::collections::HashMap;
+
+        let mut by_name: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+        for (index, path) in paths.iter().enumerate() {
+            let Ok(resolved) = std::fs::canonicalize(path) else {
+                continue;
+            };
+            let Some(name) = resolved.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            by_name
+                .entry(name.to_lowercase())
+                .or_default()
+                .push((index, resolved_path_key(&resolved)));
+        }
+        if by_name.is_empty() {
+            return Ok(None);
+        }
+
+        let mut found = None;
+        with_processes(|entry| {
+            let name = process_name(entry).to_lowercase();
+            let Some(candidates) = by_name.get(&name) else {
+                return Ok(true);
+            };
+            let pid = entry.th32ProcessID;
+            let Some((actual, started)) = process_details(pid)? else {
+                return Ok(true);
+            };
+            let actual_key = resolved_path_key(&actual);
+            if let Some((index, _)) = candidates.iter().find(|(_, key)| key == &actual_key) {
+                found = Some((
+                    *index,
+                    ProcessIdentity {
+                        pid,
+                        creation_time: started,
+                    },
+                ));
+                return Ok(false);
+            }
+            Ok(true)
+        })?;
+        Ok(found)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = paths;
         Ok(None)
     }
 }
