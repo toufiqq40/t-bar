@@ -1,4 +1,10 @@
-import { islandCloseWait, islandScale } from "./bar_animation.js";
+import {
+  islandBorderRadius,
+  islandContentOpacity,
+  islandDuration,
+  islandScale,
+  sampleIsland,
+} from "./bar_animation.js";
 import { barNavigationTarget, barZoneItems } from "./bar_navigation.js";
 import { formatHours, formatTimerHMS } from "./utils.js";
 
@@ -38,6 +44,12 @@ let statusTimerId = null;
 let audioCtx = null;
 let isClosing = false;
 let iconBust = Date.now();
+let barOpenGeneration = 0;
+let islandMetrics = islandScale(520, 196);
+let islandProgress = 0;
+let islandFrameId = null;
+let islandAnimationVersion = 0;
+let islandCancel = null;
 
 function reportError(err) {
   console.error(err);
@@ -122,14 +134,83 @@ function getSortedRecentGames() {
   return list;
 }
 
+function renderIsland(progress) {
+  islandProgress = Math.max(0, Math.min(1, progress));
+  const scaleX = islandMetrics.x + (1 - islandMetrics.x) * islandProgress;
+  const scaleY = islandMetrics.y + (1 - islandMetrics.y) * islandProgress;
+  islandSurface.style.transform = `scale(${scaleX.toFixed(5)}, ${scaleY.toFixed(5)})`;
+  islandSurface.style.borderRadius = islandBorderRadius(islandProgress);
+  shell.style.setProperty("--island-content-opacity", islandContentOpacity(islandProgress).toFixed(3));
+}
+
+function stopIslandAnimation() {
+  islandAnimationVersion += 1;
+  if (islandFrameId !== null) {
+    cancelAnimationFrame(islandFrameId);
+    islandFrameId = null;
+  }
+  if (islandCancel) {
+    const cancel = islandCancel;
+    islandCancel = null;
+    cancel();
+  }
+}
+
 function syncIslandMetrics() {
-  const scale = islandScale(islandSurface.offsetWidth, islandSurface.offsetHeight);
-  shell.style.setProperty("--island-scale-x", scale.x.toFixed(4));
-  shell.style.setProperty("--island-scale-y", scale.y.toFixed(4));
+  islandMetrics = islandScale(islandSurface.offsetWidth, islandSurface.offsetHeight);
+  renderIsland(islandProgress);
+}
+
+function resetIsland() {
+  stopIslandAnimation();
+  renderIsland(0);
 }
 
 function prefersReducedMotion() {
   return window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+}
+
+function animateIsland(target) {
+  stopIslandAnimation();
+  const from = islandProgress;
+  if (prefersReducedMotion() || from === target) {
+    renderIsland(target);
+    return Promise.resolve(true);
+  }
+
+  const version = islandAnimationVersion;
+  const duration = islandDuration(from, target);
+  const startedAt = performance.now();
+  shell.classList.add("island-animating");
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (completed) => {
+      if (settled) return;
+      settled = true;
+      if (islandCancel === cancel) islandCancel = null;
+      shell.classList.remove("island-animating");
+      resolve(completed);
+    };
+    const cancel = () => finish(false);
+    islandCancel = cancel;
+
+    const frame = (now) => {
+      if (version !== islandAnimationVersion) {
+        finish(false);
+        return;
+      }
+      const sample = sampleIsland(from, target, now - startedAt, duration);
+      renderIsland(sample.progress);
+      if (sample.done) {
+        islandFrameId = null;
+        finish(true);
+      } else {
+        islandFrameId = requestAnimationFrame(frame);
+      }
+    };
+    islandFrameId = requestAnimationFrame(frame);
+  });
 }
 
 function syncBarSize() {
@@ -410,6 +491,9 @@ async function activateItem(el) {
     try {
       activeSession = await invoke("launch_game", { gameId: clickedId });
       stopStatusClock();
+      barOpenGeneration += 1;
+      isClosing = false;
+      resetIsland();
       shell.classList.remove("open", "closing", "danger-mode");
     } catch (err) {
       reportError(err);
@@ -455,6 +539,9 @@ async function activateItem(el) {
       try {
         activeSession = await invoke("switch_game", { gameId: stateObj.targetGameId });
         stopStatusClock();
+        barOpenGeneration += 1;
+        isClosing = false;
+        resetIsland();
         shell.classList.remove("open", "closing", "danger-mode");
       } catch (err) {
         reportError(err);
@@ -531,25 +618,33 @@ async function closeBar() {
     playCue("move");
     return;
   }
+
+  const generation = ++barOpenGeneration;
   isClosing = true;
   playCue("close");
   stopStatusClock();
   syncIslandMetrics();
   shell.classList.remove("open", "danger-mode");
   shell.classList.add("closing");
-  setTimeout(async () => {
-    try {
-      await invoke("hide_bar");
-      shell.classList.remove("open", "closing");
-    } catch (err) {
-      shell.classList.remove("closing");
-      shell.classList.add("open");
-      startStatusClock();
-      reportError(err);
-    } finally {
-      isClosing = false;
-    }
-  }, islandCloseWait(prefersReducedMotion()));
+
+  try {
+    const completed = await animateIsland(0);
+    if (!completed || !isClosing || generation !== barOpenGeneration) return;
+
+    await invoke("hide_bar");
+    if (generation !== barOpenGeneration) return;
+    resetIsland();
+    shell.classList.remove("open", "closing");
+  } catch (err) {
+    if (generation !== barOpenGeneration) return;
+    shell.classList.remove("closing");
+    shell.classList.add("open");
+    startStatusClock();
+    reportError(err);
+    await animateIsland(1);
+  } finally {
+    if (generation === barOpenGeneration) isClosing = false;
+  }
 }
 
 // Button click handlers
@@ -583,24 +678,27 @@ window.addEventListener("keydown", (e) => {
 
 // Tauri events from Rust backend
 listen("bar-opened", async () => {
+  const generation = ++barOpenGeneration;
   isClosing = false;
   confirmState = null;
   confirmReturnFocus = null;
   confirmView.classList.add("hidden");
   normalView.classList.remove("hidden");
+  resetIsland();
   shell.classList.remove("open", "closing", "danger-mode");
   syncIslandMetrics();
   await refreshAll();
+  if (generation !== barOpenGeneration) return;
+
   focusZone = "games";
   focusIndex = 0;
   zoneFocusIndices.games = 0;
   zoneFocusIndices.actions = 0;
   rebuildNav();
   startStatusClock();
-  requestAnimationFrame(() => {
-    syncIslandMetrics();
-    requestAnimationFrame(() => shell.classList.add("open"));
-  });
+  syncIslandMetrics();
+  shell.classList.add("open");
+  animateIsland(1);
   playCue("open");
 });
 
