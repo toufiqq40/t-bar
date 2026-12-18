@@ -1,3 +1,5 @@
+import { formatHours, formatTimerHMS } from "./utils.js";
+
 const { invoke, convertFileSrc } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
@@ -15,8 +17,10 @@ let appData = {
 };
 
 let activeSession = { running: false, game_id: null, game_name: null, elapsed_seconds: 0 };
-let overlayStatus = { msi_running: false, rtss_running: false };
-let osdOn = true;
+let overlayStatus = { rtss_running: false, owned_running: false };
+let refreshGeneration = 0;
+let statusGeneration = 0;
+let statusPollInFlight = false;
 
 // null | { mode: "kill" } | { mode: "switch", targetGameId, targetGameName }
 let confirmState = null;
@@ -28,6 +32,11 @@ let audioCtx = null;
 let isClosing = false;
 let iconBust = Date.now();
 
+function reportError(err) {
+  console.error(err);
+  alert(err);
+}
+
 function playCue(type) {
   const s = appData.settings || {};
   if (s.ui_muted) return;
@@ -36,7 +45,9 @@ function playCue(type) {
 
   try {
     if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === "suspended") audioCtx.resume();
+    if (audioCtx.state === "suspended") {
+      audioCtx.resume().catch((err) => console.warn("Could not resume navigation audio.", err));
+    }
 
     const now = audioCtx.currentTime;
     const osc = audioCtx.createOscillator();
@@ -86,20 +97,9 @@ function playCue(type) {
       osc.start(now);
       osc.stop(now + 0.22);
     }
-  } catch (_) {}
-}
-
-function formatHoursOneDecimal(totalSeconds) {
-  return `${((Number(totalSeconds) || 0) / 3600).toFixed(1)}h`;
-}
-
-function formatTimerHMS(totalSeconds) {
-  const s = Math.max(0, Math.floor(totalSeconds));
-  const hrs = Math.floor(s / 3600);
-  const mins = Math.floor((s % 3600) / 60);
-  const secs = s % 60;
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${pad(hrs)}:${pad(mins)}:${pad(secs)}`;
+  } catch (_) {
+    // Sound is optional and must never interfere with controller or mouse navigation.
+  }
 }
 
 function getSortedRecentGames() {
@@ -118,16 +118,16 @@ function getSortedRecentGames() {
 function syncBarSize() {
   const count = (appData.games || []).length;
   const showOsd = !!overlayStatus.rtss_running;
-  const showExitMsi = !!(overlayStatus.msi_running || overlayStatus.rtss_running);
+  const showExitTools = !!overlayStatus.owned_running;
   const showKill = !!activeSession.running;
   const modalOpen = !!confirmState;
   invoke("bar_resize", {
     gameCount: count,
     showOsd,
-    showExitMsi,
+    showExitTools,
     showKill,
     modalOpen,
-  }).catch(() => {});
+  }).catch(reportError);
 }
 
 function updateStatusStrip() {
@@ -156,20 +156,16 @@ function updateStatusStrip() {
 function updateActionPills() {
   const actionsStrip = document.getElementById("actionsStrip");
   const pillOsd = document.getElementById("pillOsd");
-  const pillExitMsi = document.getElementById("pillExitMsi");
+  const pillExitTools = document.getElementById("pillExitTools");
   const pillKill = document.getElementById("pillKill");
-
-  document.getElementById("osdDot").className = `pill-dot ${osdOn ? "on" : "off"}`;
-  document.getElementById("osdLabel").textContent = osdOn ? "OSD: ON" : "OSD: OFF";
-
   const showOsd = !!overlayStatus.rtss_running;
-  const showExitMsi = !!(overlayStatus.msi_running || overlayStatus.rtss_running);
+  const showExitTools = !!overlayStatus.owned_running;
   const showKill = !!activeSession.running;
 
   pillOsd.classList.toggle("hidden", !showOsd);
-  pillExitMsi.classList.toggle("hidden", !showExitMsi);
+  pillExitTools.classList.toggle("hidden", !showExitTools);
   pillKill.classList.toggle("hidden", !showKill);
-  actionsStrip.classList.toggle("hidden", !(showOsd || showExitMsi || showKill));
+  actionsStrip.classList.toggle("hidden", !(showOsd || showExitTools || showKill));
 }
 
 function renderGames() {
@@ -214,7 +210,7 @@ function renderGames() {
 
     const pt = document.createElement("div");
     pt.className = "playtime";
-    pt.textContent = formatHoursOneDecimal(game.playtime_seconds);
+    pt.textContent = formatHours(game.playtime_seconds);
 
     tile.appendChild(logoBox);
     tile.appendChild(pt);
@@ -297,14 +293,10 @@ async function activateItem(el) {
   if (action === "launch") {
     const clickedId = el.dataset.gameId;
     const clickedName = el.dataset.gameName || "Game";
-
-    // Clicking the ALREADY running game smoothly closes T-BAR & resumes it!
     if (activeSession.running && activeSession.game_id === clickedId) {
-      closeBar();
+      await closeBar();
       return;
     }
-
-    // Clicking a DIFFERENT game while one is running asks Exit & Switch / Cancel
     if (activeSession.running && activeSession.game_id !== clickedId) {
       playCue("select");
       showConfirmCard({ mode: "switch", targetGameId: clickedId, targetGameName: clickedName });
@@ -317,26 +309,24 @@ async function activateItem(el) {
       stopStatusClock();
       shell.classList.remove("open", "closing", "danger-mode");
     } catch (err) {
-      console.error(err);
+      reportError(err);
     }
   } else if (action === "osd") {
     playCue("select");
     try {
-      osdOn = await invoke("toggle_rtss_osd");
-      updateActionPills();
+      await invoke("toggle_rtss_osd");
     } catch (err) {
-      console.error(err);
+      reportError(err);
     }
-  } else if (action === "exit-msi") {
+  } else if (action === "exit-tools") {
     playCue("kill");
     try {
-      await invoke("exit_msi_and_rtss");
-      overlayStatus = { msi_running: false, rtss_running: false };
+      overlayStatus = await invoke("exit_overlay_tools");
       updateActionPills();
       syncBarSize();
       rebuildNav();
     } catch (err) {
-      console.error(err);
+      reportError(err);
     }
   } else if (action === "kill") {
     playCue("select");
@@ -354,7 +344,7 @@ async function activateItem(el) {
       try {
         activeSession = await invoke("force_kill_game");
       } catch (err) {
-        console.error(err);
+        reportError(err);
       }
       await refreshAll();
     } else if (stateObj.mode === "switch") {
@@ -363,21 +353,31 @@ async function activateItem(el) {
         stopStatusClock();
         shell.classList.remove("open", "closing", "danger-mode");
       } catch (err) {
-        console.error(err);
+        reportError(err);
       }
     }
   }
 }
 
 async function refreshAll() {
-  iconBust = Date.now();
+  const generation = ++refreshGeneration;
   try {
-    appData = await invoke("get_data");
-    activeSession = await invoke("get_active_session");
-    overlayStatus = await invoke("get_overlay_status");
-    osdOn = await invoke("get_osd_state");
+    const [data, session, overlay] = await Promise.all([
+      invoke("get_data"),
+      invoke("get_active_session"),
+      invoke("get_overlay_status").catch((err) => {
+        reportError(err);
+        return overlayStatus;
+      }),
+    ]);
+    if (generation !== refreshGeneration) return;
+    appData = data;
+    activeSession = session;
+    overlayStatus = overlay;
+    iconBust = Date.now();
   } catch (err) {
-    console.error(err);
+    reportError(err);
+    return;
   }
   renderGames();
   updateActionPills();
@@ -388,18 +388,30 @@ async function refreshAll() {
 
 function startStatusClock() {
   stopStatusClock();
+  const generation = statusGeneration;
+  statusPollInFlight = false;
   updateStatusStrip();
   statusTimerId = setInterval(async () => {
+    if (statusPollInFlight) return;
+    statusPollInFlight = true;
     try {
       if (activeSession.running) {
-        activeSession = await invoke("get_active_session");
+        const session = await invoke("get_active_session");
+        if (generation !== statusGeneration) return;
+        activeSession = session;
       }
-    } catch (_) {}
-    updateStatusStrip();
+    } catch (err) {
+      console.error(err);
+    } finally {
+      if (generation === statusGeneration) statusPollInFlight = false;
+    }
+    if (generation === statusGeneration) updateStatusStrip();
   }, 1000);
 }
 
 function stopStatusClock() {
+  statusGeneration += 1;
+  statusPollInFlight = false;
   if (statusTimerId !== null) {
     clearInterval(statusTimerId);
     statusTimerId = null;
@@ -419,14 +431,22 @@ async function closeBar() {
   shell.classList.remove("open", "danger-mode");
   shell.classList.add("closing");
   setTimeout(async () => {
-    shell.classList.remove("closing");
-    isClosing = false;
-    await invoke("hide_bar");
+    try {
+      await invoke("hide_bar");
+      shell.classList.remove("closing");
+    } catch (err) {
+      shell.classList.remove("closing");
+      shell.classList.add("open");
+      startStatusClock();
+      reportError(err);
+    } finally {
+      isClosing = false;
+    }
   }, 165);
 }
 
 // Button click handlers
-["pillOsd", "pillExitMsi", "pillKill", "confirmYesBtn", "confirmNoBtn"].forEach((id) => {
+["pillOsd", "pillExitTools", "pillKill", "confirmYesBtn", "confirmNoBtn"].forEach((id) => {
   const btn = document.getElementById(id);
   if (btn) btn.addEventListener("click", () => activateItem(btn));
 });
@@ -480,16 +500,22 @@ listen("bar-nav-y", (e) => moveFocus(Number(e.payload) || 0));
 listen("bar-select", () => activateItem(navItems[focusIndex]));
 listen("library-updated", () => refreshAll());
 listen("game-state-changed", (e) => {
-  if (e.payload) {
-    activeSession = e.payload;
-  }
+  if (e.payload) activeSession = e.payload;
   renderGames();
   updateActionPills();
   updateStatusStrip();
   if (!confirmState) syncBarSize();
   rebuildNav();
+  refreshAll();
 });
+listen("overlay-status-changed", (e) => {
+  overlayStatus = e.payload;
+  updateActionPills();
+  if (!confirmState) syncBarSize();
+  rebuildNav();
+  refreshAll();
+});
+listen("app-error", (e) => console.error(e.payload));
 
-// Initial load
 refreshAll();
 

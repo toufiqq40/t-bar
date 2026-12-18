@@ -85,17 +85,17 @@
         </div>
 
         <div class="field">
-          <label for="setAfterburner">MSI Afterburner Path (.exe)</label>
+          <label for="setAfterburner">MSI Afterburner Path (optional)</label>
           <div class="input-with-btn">
-            <input type="text" id="setAfterburner" placeholder="C:\Users\toufiq\Desktop\softwares\MSI Afterburner\MSIAfterburner.exe" />
+            <input type="text" id="setAfterburner" placeholder="C:\Program Files (x86)\MSI Afterburner\MSIAfterburner.exe" />
             <button class="btn" id="browseAfterburnerBtn">Browse…</button>
           </div>
         </div>
 
         <div class="field">
-          <label for="setRtss">RTSS Path (.exe)</label>
+          <label for="setRtss">RTSS Path (optional)</label>
           <div class="input-with-btn">
-            <input type="text" id="setRtss" placeholder="C:\Users\toufiq\Desktop\softwares\RivaTuner Statistics Server\RTSS.exe" />
+            <input type="text" id="setRtss" placeholder="C:\Program Files (x86)\RivaTuner Statistics Server\RTSS.exe" />
             <button class="btn" id="browseRtssBtn">Browse…</button>
           </div>
         </div>
@@ -146,7 +146,7 @@
 
       <div class="field">
         <label for="gamePlaytimeHours">Playtime (hours)</label>
-        <input type="number" id="gamePlaytimeHours" step="0.1" min="0" value="0.0" />
+        <input type="number" id="gamePlaytimeHours" step="any" min="0" value="0" required />
       </div>
 
       <div class="modal-actions">
@@ -156,6 +156,6 @@
     </div>
   </div>
 
-  <script src="main.js"></script>
+  <script type="module" src="main.js"></script>
 </body>
 </html>

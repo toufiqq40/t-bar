@@ -1,73 +1,120 @@
+#[cfg(target_os = "windows")]
 mod gamepad;
+mod overlay;
 mod process_mgr;
+mod session_clock;
 mod state;
 mod windows_ops;
 
+use overlay::{OverlayManager, OverlayStatus};
 use process_mgr::{ActiveSessionInfo, ProcessManager};
-use serde::Serialize;
 use state::{generate_id, set_auto_start, AppState, GameEntry, LauncherData, Settings};
-use std::os::windows::process::CommandExt;
+#[cfg(target_os = "windows")]
 use std::path::Path;
-use std::process::Command;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Listener, Manager, PhysicalPosition, PhysicalSize, WindowEvent};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-#[derive(Debug, Clone, Serialize)]
-pub struct OverlayStatus {
-    pub msi_running: bool,
-    pub rtss_running: bool,
+fn emit_error(app: &AppHandle, message: impl Into<String>) {
+    let _ = app.emit("app-error", message.into());
 }
 
-#[tauri::command]
-fn get_data(state: tauri::State<'_, AppState>) -> LauncherData {
-    state.data.lock().unwrap().clone()
+fn data_snapshot(app: &AppHandle) -> Result<LauncherData, String> {
+    Ok(app
+        .state::<AppState>()
+        .data
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone())
 }
 
-#[tauri::command]
-fn get_overlay_status() -> OverlayStatus {
-    let (msi_running, rtss_running) = windows_ops::get_overlay_tools_status();
-    OverlayStatus {
-        msi_running,
-        rtss_running,
-    }
+#[tauri::command(async)]
+fn get_data(app: AppHandle) -> Result<LauncherData, String> {
+    data_snapshot(&app)
 }
 
-#[tauri::command]
-fn exit_msi_and_rtss() {
-    windows_ops::close_afterburner_and_rtss();
+#[tauri::command(async)]
+fn get_overlay_status(app: AppHandle) -> Result<OverlayStatus, String> {
+    let data = data_snapshot(&app)?;
+    app.state::<OverlayManager>().status(&data.settings)
 }
 
-#[tauri::command]
-fn extract_exe_icon(state: tauri::State<'_, AppState>, exe_path: String) -> Result<String, String> {
-    let exe = Path::new(&exe_path);
-    if !exe.exists() {
-        return Err("Executable not found.".to_string());
-    }
-
-    let base_dir = state.data_path.parent().unwrap_or_else(|| Path::new("."));
-    let cache_dir = base_dir.join("icons_cache");
-    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("Could not create icons_cache: {e}"))?;
-
-    let stem = exe
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("game")
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
+#[tauri::command(async)]
+fn exit_overlay_tools(app: AppHandle) -> Result<OverlayStatus, String> {
+    let pm = app.state::<ProcessManager>();
+    let _lifecycle = pm.lifecycle.lock().map_err(|e| e.to_string())?;
+    let overlay = app.state::<OverlayManager>();
+    let close_error = overlay.close_owned().err();
+    let status = data_snapshot(&app).and_then(|data| overlay.status(&data.settings));
+    match status {
+        Ok(status) => {
+            let _ = app.emit("overlay-status-changed", status.clone());
+            match close_error {
+                Some(e) => Err(e),
+                None => Ok(status),
             }
-        })
-        .collect::<String>();
+        }
+        Err(status_error) => Err(match close_error {
+            Some(close_error) => {
+                format!("{close_error}; additionally could not refresh tool status: {status_error}")
+            }
+            None => status_error,
+        }),
+    }
+}
 
-    let out_path = cache_dir.join(format!("{stem}.png"));
+#[tauri::command(async)]
+fn extract_exe_icon(app: AppHandle, exe_path: String) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
 
-    let ps_script = r#"
+        let exe = Path::new(&exe_path);
+        if !exe.is_file() {
+            return Err("Executable not found.".to_string());
+        }
+
+        let state = app.state::<AppState>();
+        let base_dir = state.data_path.parent().unwrap_or_else(|| Path::new("."));
+        let cache_dir = base_dir.join("icons_cache");
+        std::fs::create_dir_all(&cache_dir)
+            .map_err(|e| format!("Could not create icons_cache: {e}"))?;
+
+        let canonical = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+        let mut hasher = DefaultHasher::new();
+        canonical.to_string_lossy().to_lowercase().hash(&mut hasher);
+        if let Ok(metadata) = exe.metadata() {
+            metadata.len().hash(&mut hasher);
+            metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .hash(&mut hasher);
+        }
+        let path_hash = hasher.finish();
+        let stem = exe
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("game")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        let out_path = cache_dir.join(format!("{stem}_{path_hash:016x}.png"));
+        if std::fs::metadata(&out_path)
+            .map(|metadata| metadata.is_file() && metadata.len() > 0)
+            .unwrap_or(false)
+        {
+            return Ok(out_path.to_string_lossy().to_string());
+        }
+
+        let ps_script = r#"
 Add-Type -AssemblyName System.Drawing
 $code = @"
 using System;
@@ -142,124 +189,145 @@ if ($null -ne $bmp) {
 exit 1
 "#;
 
-    let status = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            ps_script,
-        ])
-        .env("ICON_SRC", &exe_path)
-        .env("ICON_OUT", out_path.to_string_lossy().as_ref())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map_err(|e| format!("Icon extraction failed: {e}"))?;
+        let status = windows_ops::hidden_command("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                ps_script,
+            ])
+            .env("ICON_SRC", &exe_path)
+            .env("ICON_OUT", out_path.to_string_lossy().as_ref())
+            .status()
+            .map_err(|e| format!("Icon extraction failed: {e}"))?;
 
-    if status.success() && out_path.exists() {
-        Ok(out_path.to_string_lossy().to_string())
-    } else {
-        Err("No embedded icon found in this .exe".to_string())
+        if status.success() && out_path.exists() {
+            Ok(out_path.to_string_lossy().to_string())
+        } else {
+            Err("No embedded icon found in this .exe".to_string())
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, exe_path);
+        Err("Icon extraction is only supported on Windows.".to_string())
     }
 }
 
-#[tauri::command]
-fn add_or_update_game(
-    app: AppHandle,
-    state: tauri::State<'_, AppState>,
-    mut game: GameEntry,
-) -> Result<LauncherData, String> {
-    if game.id.trim().is_empty() {
+#[tauri::command(async)]
+fn add_or_update_game(app: AppHandle, mut game: GameEntry) -> Result<LauncherData, String> {
+    let pm = app.state::<ProcessManager>();
+    let _lifecycle = pm.lifecycle.lock().map_err(|e| e.to_string())?;
+    game.id = game.id.trim().to_string();
+    game.name = game.name.trim().to_string();
+    game.exe_path = game.exe_path.trim().to_string();
+    game.logo_path = game.logo_path.trim().to_string();
+    game.args = game.args.trim().to_string();
+    game.working_dir = game.working_dir.trim().to_string();
+    if game.name.is_empty() || game.exe_path.is_empty() {
+        return Err("Game name and executable path are required.".to_string());
+    }
+    if game.id.is_empty() {
         game.id = generate_id();
     }
-    let snapshot = {
-        let mut data = state.data.lock().map_err(|e| e.to_string())?;
+
+    let snapshot = app.state::<AppState>().update(|data| {
         if let Some(existing) = data.games.iter_mut().find(|g| g.id == game.id) {
-            if game.last_played == 0 {
-                game.last_played = existing.last_played;
-            }
-            *existing = game;
+            game.last_played = existing.last_played;
+            *existing = game.clone();
         } else {
-            data.games.push(game);
+            data.games.push(game.clone());
         }
         data.clone()
-    };
-    state.save()?;
+    })?;
     let _ = app.emit("library-updated", ());
     Ok(snapshot)
 }
 
-#[tauri::command]
-fn remove_game(
-    app: AppHandle,
-    state: tauri::State<'_, AppState>,
-    game_id: String,
-) -> Result<LauncherData, String> {
-    let snapshot = {
-        let mut data = state.data.lock().map_err(|e| e.to_string())?;
+#[tauri::command(async)]
+fn remove_game(app: AppHandle, game_id: String) -> Result<LauncherData, String> {
+    let pm = app.state::<ProcessManager>();
+    let _lifecycle = pm.lifecycle.lock().map_err(|e| e.to_string())?;
+    if pm.info()?.game_id.as_deref() == Some(game_id.as_str()) {
+        return Err("Stop the running game before removing it.".to_string());
+    }
+    if !data_snapshot(&app)?.games.iter().any(|g| g.id == game_id) {
+        return Err("Game not found.".to_string());
+    }
+
+    let snapshot = app.state::<AppState>().update(|data| {
         data.games.retain(|g| g.id != game_id);
         data.clone()
-    };
-    state.save()?;
+    })?;
     let _ = app.emit("library-updated", ());
     Ok(snapshot)
 }
 
-#[tauri::command]
-fn save_settings(
-    app: AppHandle,
-    state: tauri::State<'_, AppState>,
-    mut settings: Settings,
-) -> Result<Settings, String> {
-    settings.rtss_osd_hotkey = "Ctrl+Q".to_string();
-    set_auto_start(settings.auto_start)?;
-    {
-        let mut data = state.data.lock().map_err(|e| e.to_string())?;
-        data.settings = settings.clone();
+#[tauri::command(async)]
+fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, String> {
+    if !settings.ui_volume.is_finite() || !(0.0..=1.0).contains(&settings.ui_volume) {
+        return Err("UI volume must be between 0 and 1.".to_string());
     }
-    state.save()?;
+    let state = app.state::<AppState>();
+    let _settings_guard = state.settings_update.lock().map_err(|e| e.to_string())?;
+    let pm = app.state::<ProcessManager>();
+    let _lifecycle = pm.lifecycle.lock().map_err(|e| e.to_string())?;
+    let previous = data_snapshot(&app)?.settings;
+    let auto_start_changed = previous.auto_start != settings.auto_start;
+
+    if auto_start_changed {
+        set_auto_start(settings.auto_start)?;
+    }
+    if let Err(save_error) = state.update(|data| {
+        data.settings = settings.clone();
+    }) {
+        if auto_start_changed {
+            if let Err(rollback_error) = set_auto_start(previous.auto_start) {
+                return Err(format!(
+                    "{save_error}; additionally could not restore the previous startup setting: {rollback_error}"
+                ));
+            }
+        }
+        return Err(save_error);
+    }
+
     let _ = app.emit("library-updated", ());
     Ok(settings)
 }
 
-#[tauri::command]
-fn get_active_session(pm: tauri::State<'_, ProcessManager>) -> ActiveSessionInfo {
-    pm.info()
+#[tauri::command(async)]
+fn get_active_session(app: AppHandle) -> Result<ActiveSessionInfo, String> {
+    app.state::<ProcessManager>().info()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn launch_game(app: AppHandle, game_id: String) -> Result<ActiveSessionInfo, String> {
-    let res = process_mgr::launch_game(app.clone(), game_id)?;
-    hide_bar_internal(&app, false);
-    Ok(res)
+    let result = process_mgr::launch_game(app.clone(), game_id)?;
+    if let Err(e) = hide_bar_internal(&app, false) {
+        emit_error(&app, e);
+    }
+    Ok(result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn switch_game(app: AppHandle, game_id: String) -> Result<ActiveSessionInfo, String> {
-    let res = process_mgr::switch_to_game(app.clone(), game_id)?;
-    hide_bar_internal(&app, false);
-    Ok(res)
+    let result = process_mgr::switch_to_game(app.clone(), game_id)?;
+    if let Err(e) = hide_bar_internal(&app, false) {
+        emit_error(&app, e);
+    }
+    Ok(result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn force_kill_game(app: AppHandle) -> Result<ActiveSessionInfo, String> {
     process_mgr::force_kill_current(app)
 }
 
-#[tauri::command]
-fn toggle_rtss_osd(state: tauri::State<'_, AppState>) -> Result<bool, String> {
-    #[cfg(target_os = "windows")]
-    windows_ops::send_ctrl_q()?;
-
-    let mut on = state.osd_on.lock().map_err(|e| e.to_string())?;
-    *on = !*on;
-    Ok(*on)
-}
-
-#[tauri::command]
-fn get_osd_state(state: tauri::State<'_, AppState>) -> bool {
-    *state.osd_on.lock().unwrap()
+#[tauri::command(async)]
+fn toggle_rtss_osd() -> Result<(), String> {
+    windows_ops::send_ctrl_q()
 }
 
 #[tauri::command]
@@ -267,16 +335,23 @@ fn bar_resize(
     app: AppHandle,
     game_count: usize,
     show_osd: bool,
-    show_exit_msi: bool,
+    show_exit_tools: bool,
     show_kill: bool,
     modal_open: bool,
 ) {
-    position_compact_bar(&app, game_count, show_osd, show_exit_msi, show_kill, modal_open);
+    position_compact_bar(
+        &app,
+        game_count,
+        show_osd,
+        show_exit_tools,
+        show_kill,
+        modal_open,
+    );
 }
 
-#[tauri::command]
-fn hide_bar(app: AppHandle) {
-    hide_bar_internal(&app, true);
+#[tauri::command(async)]
+fn hide_bar(app: AppHandle) -> Result<(), String> {
+    hide_bar_internal(&app, true)
 }
 
 #[tauri::command]
@@ -298,7 +373,7 @@ fn position_compact_bar(
     app: &AppHandle,
     game_count: usize,
     show_osd: bool,
-    show_exit_msi: bool,
+    show_exit_tools: bool,
     show_kill: bool,
     modal_open: bool,
 ) {
@@ -317,21 +392,9 @@ fn position_compact_bar(
                 } else {
                     visible_games * 84.0 + (visible_games - 1.0) * 12.0 + 20.0
                 };
-
-                let mut pill_count = 0;
-                if show_osd {
-                    pill_count += 1;
-                }
-                if show_exit_msi {
-                    pill_count += 1;
-                }
-                if show_kill {
-                    pill_count += 1;
-                }
+                let pill_count = show_osd as usize + show_exit_tools as usize + show_kill as usize;
                 let actions_w = if pill_count > 0 { 148.0 } else { 0.0 };
-
-                let chrome_w = 60.0;
-                let w = (base_games_w + actions_w + chrome_w).max(260.0);
+                let w = (base_games_w + actions_w + 60.0).max(260.0);
                 let max_w = (m_size.width as f64 / scale) - 48.0;
                 let h = if pill_count >= 3 { 212.0 } else { 196.0 };
                 (w.min(max_w), h)
@@ -339,76 +402,96 @@ fn position_compact_bar(
 
             let bar_w = (final_logical_w * scale) as u32;
             let bar_h = (logical_h * scale) as u32;
-            let margin_top = (10.0 * scale) as i32;
-
             let x = m_pos.x + ((m_size.width as i32) - (bar_w as i32)) / 2;
-            let y = m_pos.y + margin_top;
-
+            let y = m_pos.y + (10.0 * scale) as i32;
             let _ = bar.set_size(PhysicalSize::new(bar_w, bar_h));
             let _ = bar.set_position(PhysicalPosition::new(x, y));
         }
     }
 }
 
-fn show_bar_internal(app: &AppHandle) {
+fn show_bar_internal(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
+    let _operation = state.bar_operation.lock().map_err(|e| e.to_string())?;
+    process_mgr::detect_and_attach_running_game(app)?;
     let pm = app.state::<ProcessManager>();
-
-    // Auto-detect games started outside T-BAR before suspending!
-    process_mgr::detect_and_attach_running_game(app);
-
-    let game_count = {
-        let data = state.data.lock().unwrap();
-        data.games.len()
+    let data = data_snapshot(app)?;
+    let overlay_status = match app.state::<OverlayManager>().status(&data.settings) {
+        Ok(status) => status,
+        Err(e) => {
+            emit_error(app, e);
+            OverlayStatus::default()
+        }
     };
-    let (msi_running, rtss_running) = windows_ops::get_overlay_tools_status();
-    let show_kill = pm.info().running;
+    let show_kill = pm.info()?.running;
 
     #[cfg(target_os = "windows")]
     {
-        let fg = windows_ops::get_foreground_hwnd();
-        *state.prev_hwnd.lock().unwrap() = fg;
+        let foreground = windows_ops::get_foreground_hwnd();
+        *state.prev_hwnd.lock().map_err(|e| e.to_string())? = foreground;
     }
 
-    pm.suspend_active_if_running();
+    pm.suspend_active_if_running()?;
+    let show_result = (|| -> Result<(), String> {
+        position_compact_bar(
+            app,
+            data.games.len(),
+            overlay_status.rtss_running,
+            overlay_status.owned_running,
+            show_kill,
+            false,
+        );
 
-    position_compact_bar(
-        app,
-        game_count,
-        rtss_running,
-        msi_running || rtss_running,
-        show_kill,
-        false,
-    );
-
-    if let Some(bar) = app.get_webview_window("bar") {
+        let bar = app
+            .get_webview_window("bar")
+            .ok_or_else(|| "The T-BAR overlay window is unavailable.".to_string())?;
         #[cfg(target_os = "windows")]
-        if let Ok(hwnd) = bar.hwnd() {
+        {
+            let hwnd = bar
+                .hwnd()
+                .map_err(|e| format!("Could not access the overlay window: {e}"))?;
             windows_ops::show_bar_and_focus(hwnd.0 as isize);
         }
-
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = bar.show();
-            let _ = bar.set_focus();
+            bar.show().map_err(|e| e.to_string())?;
+            bar.set_focus().map_err(|e| e.to_string())?;
         }
-
-        *state.bar_visible.lock().unwrap() = true;
+        *state.bar_visible.lock().map_err(|e| e.to_string())? = true;
         let _ = app.emit_to("bar", "bar-opened", ());
+        Ok(())
+    })();
+
+    if let Err(show_error) = show_result {
+        if let Some(bar) = app.get_webview_window("bar") {
+            #[cfg(target_os = "windows")]
+            if let Ok(hwnd) = bar.hwnd() {
+                windows_ops::hide_bar_hard(hwnd.0 as isize);
+            }
+            let _ = bar.hide();
+        }
+        return match pm.resume_if_suspended() {
+            Ok(_) => Err(show_error),
+            Err(resume_error) => Err(format!(
+                "{show_error}; additionally could not resume the game: {resume_error}"
+            )),
+        };
     }
+    Ok(())
 }
 
-fn hide_bar_internal(app: &AppHandle, restore_focus: bool) {
+fn hide_bar_internal(app: &AppHandle, restore_focus: bool) -> Result<(), String> {
     let state = app.state::<AppState>();
+    let _operation = state.bar_operation.lock().map_err(|e| e.to_string())?;
     let pm = app.state::<ProcessManager>();
+    pm.resume_if_suspended()?;
 
     let was_open = {
-        let mut vis = state.bar_visible.lock().unwrap();
-        let prev = *vis;
-        *vis = false;
-        prev
+        let mut visible = state.bar_visible.lock().map_err(|e| e.to_string())?;
+        let previous = *visible;
+        *visible = false;
+        previous
     };
-
     if let Some(bar) = app.get_webview_window("bar") {
         #[cfg(target_os = "windows")]
         if let Ok(hwnd) = bar.hwnd() {
@@ -417,28 +500,48 @@ fn hide_bar_internal(app: &AppHandle, restore_focus: bool) {
         let _ = bar.hide();
     }
 
-    pm.resume_if_suspended();
-
     if was_open && restore_focus {
         #[cfg(target_os = "windows")]
         {
-            let prev = *state.prev_hwnd.lock().unwrap();
-            windows_ops::restore_foreground_hwnd(prev);
+            let previous = *state.prev_hwnd.lock().map_err(|e| e.to_string())?;
+            windows_ops::restore_foreground_hwnd(previous);
         }
     }
+    Ok(())
 }
 
 fn toggle_bar(app: &AppHandle) {
-    let is_open = {
-        let state = app.state::<AppState>();
-        let open = *state.bar_visible.lock().unwrap();
-        open
-    };
+    let is_open = app
+        .state::<AppState>()
+        .bar_visible
+        .lock()
+        .map(|visible| *visible)
+        .unwrap_or(false);
     if is_open {
         let _ = app.emit_to("bar", "bar-close", ());
-    } else {
-        show_bar_internal(app);
+    } else if let Err(e) = show_bar_internal(app) {
+        open_main_window(app);
+        emit_error(app, e);
     }
+}
+
+fn quit(app: &AppHandle) {
+    let result = (|| {
+        let pm = app.state::<ProcessManager>();
+        let _lifecycle = pm.lifecycle.lock().map_err(|e| e.to_string())?;
+        if pm.info()?.running {
+            return Err(
+                "Stop the running game before quitting so its playtime can be saved.".to_string(),
+            );
+        }
+        app.state::<OverlayManager>().close_owned()
+    })();
+    if let Err(e) = result {
+        open_main_window(app);
+        emit_error(app, e);
+        return;
+    }
+    app.exit(0);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -451,25 +554,37 @@ pub fn run() {
             open_main_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
-        .manage(AppState::new())
-        .manage(ProcessManager::new())
         .setup(move |app| {
+            let app_state = AppState::new().map_err(|e| {
+                windows_ops::show_startup_error(&e);
+                std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+            })?;
+            app.manage(app_state);
+            app.manage(OverlayManager::new());
+            app.manage(ProcessManager::new());
+
             let open_item = MenuItem::with_id(app, "open_main", "Open T-BAR", true, None::<&str>)?;
-            let bar_item = MenuItem::with_id(app, "toggle_bar", "Show / Hide Bar", true, None::<&str>)?;
+            let bar_item =
+                MenuItem::with_id(app, "toggle_bar", "Show / Hide Bar", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open_item, &bar_item, &quit_item])?;
+            let icon = app.default_window_icon().cloned().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "Application icon is missing")
+            })?;
 
             TrayIconBuilder::new()
-                .icon(app.default_window_icon().unwrap().clone())
+                .icon(icon)
                 .menu(&menu)
                 .tooltip("T-BAR")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open_main" => open_main_window(app),
-                    "toggle_bar" => toggle_bar(app),
+                    "toggle_bar" => {
+                        let app = app.clone();
+                        std::thread::spawn(move || toggle_bar(&app));
+                    }
                     "quit" => {
-                        let pm = app.state::<ProcessManager>();
-                        pm.resume_if_suspended();
-                        app.exit(0);
+                        let app = app.clone();
+                        std::thread::spawn(move || quit(&app));
                     }
                     _ => {}
                 })
@@ -493,7 +608,6 @@ pub fn run() {
                         let _ = win_clone.hide();
                     }
                 });
-
                 if !start_minimized {
                     let _ = main_win.show();
                     let _ = main_win.set_focus();
@@ -502,17 +616,17 @@ pub fn run() {
 
             let handle = app.handle().clone();
             app.listen("home-button-toggle", move |_| {
-                toggle_bar(&handle);
+                let handle = handle.clone();
+                std::thread::spawn(move || toggle_bar(&handle));
             });
-
+            #[cfg(target_os = "windows")]
             gamepad::spawn_gamepad_listener(app.handle().clone());
-
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_data,
             get_overlay_status,
-            exit_msi_and_rtss,
+            exit_overlay_tools,
             extract_exe_icon,
             add_or_update_game,
             remove_game,
@@ -522,7 +636,6 @@ pub fn run() {
             switch_game,
             force_kill_game,
             toggle_rtss_osd,
-            get_osd_state,
             bar_resize,
             hide_bar,
             hide_main_window,

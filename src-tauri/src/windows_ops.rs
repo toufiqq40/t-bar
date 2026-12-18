@@ -1,23 +1,34 @@
-use std::os::windows::process::CommandExt;
-use std::process::Command;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+#[cfg(target_os = "windows")]
 use std::thread;
 use std::time::Duration;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    creation_time: u64,
+}
 
 #[cfg(target_os = "windows")]
 use std::ffi::c_void;
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, HANDLE, HWND, INVALID_HANDLE_VALUE,
+    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::System::Threading::OpenProcess;
+use windows_sys::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -25,10 +36,574 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    GetForegroundWindow, GetWindowLongPtrW, MessageBoxW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, MB_ICONERROR, MB_OK, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(target_os = "windows")]
+const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
+
+pub(crate) fn hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
+    let command = Command::new(program);
+    #[cfg(target_os = "windows")]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        let mut command = command;
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    };
+    command
+}
+
+pub(crate) fn output_details(output: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    format!("{stdout} {stderr}")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(target_os = "windows")]
+fn creation_time(handle: HANDLE) -> Result<u64, String> {
+    let mut created = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetProcessTimes(
+            handle,
+            &mut created,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "Could not read the process start time (Windows error {}).",
+            unsafe { GetLastError() }
+        ));
+    }
+    Ok(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
+}
+
+/// A PID is reusable, so the creation time is part of every tracked identity.
+pub fn identify_process(pid: u32) -> Result<Option<ProcessIdentity>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            let error = unsafe { GetLastError() };
+            if error == ERROR_INVALID_PARAMETER {
+                return Ok(None);
+            }
+            return Err(format!(
+                "Could not open process {pid} (Windows error {error})."
+            ));
+        }
+        let handle = Handle(raw);
+        return Ok(Some(ProcessIdentity {
+            pid,
+            creation_time: creation_time(handle.0)?,
+        }));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(Some(ProcessIdentity {
+            pid,
+            creation_time: 0,
+        }))
+    }
+}
+
+/// Parses the quoting and backslash rules used by the Windows C runtime.
+pub fn parse_args(input: &str) -> Result<Vec<String>, String> {
+    if input.contains('\0') {
+        return Err("Launch arguments cannot contain a null character.".to_string());
+    }
+    let chars: Vec<char> = input
+        .trim_matches(|c| c == ' ' || c == '\t')
+        .chars()
+        .collect();
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut index = 0;
+    let mut in_quotes = false;
+    let mut started = false;
+
+    while index < chars.len() {
+        if chars[index] == '\\' {
+            let start = index;
+            while index < chars.len() && chars[index] == '\\' {
+                index += 1;
+            }
+            let backslashes = index - start;
+
+            if index < chars.len() && chars[index] == '"' {
+                for _ in 0..backslashes / 2 {
+                    current.push('\\');
+                }
+                started = true;
+                if backslashes % 2 == 1 {
+                    current.push('"');
+                    index += 1;
+                } else if in_quotes && index + 1 < chars.len() && chars[index + 1] == '"' {
+                    current.push('"');
+                    index += 2;
+                } else {
+                    in_quotes = !in_quotes;
+                    index += 1;
+                }
+            } else {
+                for _ in 0..backslashes {
+                    current.push('\\');
+                }
+                started = true;
+            }
+            continue;
+        }
+
+        match chars[index] {
+            '"' => {
+                started = true;
+                if in_quotes && index + 1 < chars.len() && chars[index + 1] == '"' {
+                    current.push('"');
+                    index += 2;
+                } else {
+                    in_quotes = !in_quotes;
+                    index += 1;
+                }
+            }
+            ' ' | '\t' if !in_quotes => {
+                if started {
+                    args.push(std::mem::take(&mut current));
+                    started = false;
+                }
+                index += 1;
+            }
+            c => {
+                current.push(c);
+                started = true;
+                index += 1;
+            }
+        }
+    }
+
+    if in_quotes {
+        return Err("Launch arguments contain an unclosed quote.".to_string());
+    }
+    if started {
+        args.push(current);
+    }
+    Ok(args)
+}
+
+#[cfg(target_os = "windows")]
+struct Handle(HANDLE);
+
+#[cfg(target_os = "windows")]
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+// A Win32 handle has unique ownership here and may be waited on or closed from any thread.
+#[cfg(target_os = "windows")]
+unsafe impl Send for Handle {}
+
+pub struct ProcessWaitHandle {
+    #[cfg(target_os = "windows")]
+    handle: Handle,
+}
+
+impl ProcessWaitHandle {
+    pub fn open(identity: ProcessIdentity) -> Result<Option<Self>, String> {
+        #[cfg(target_os = "windows")]
+        {
+            let raw = unsafe {
+                OpenProcess(
+                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    identity.pid,
+                )
+            };
+            if raw.is_null() {
+                let error = unsafe { GetLastError() };
+                if error == ERROR_INVALID_PARAMETER {
+                    return Ok(None);
+                }
+                return Err(format!(
+                    "Could not open process {} (Windows error {error}).",
+                    identity.pid
+                ));
+            }
+            let handle = Handle(raw);
+            if creation_time(handle.0)? != identity.creation_time {
+                return Ok(None);
+            }
+            Ok(Some(Self { handle }))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = identity;
+            Ok(None)
+        }
+    }
+
+    /// Returns true when the process exited and false when the timeout elapsed.
+    pub fn wait(&self, timeout: Duration) -> Result<bool, String> {
+        #[cfg(target_os = "windows")]
+        {
+            let millis = timeout.as_millis().min(u32::MAX as u128) as u32;
+            let result = unsafe { WaitForSingleObject(self.handle.0, millis) };
+            match result {
+                WAIT_OBJECT_0 => Ok(true),
+                WAIT_TIMEOUT => Ok(false),
+                WAIT_FAILED => Err(format!(
+                    "Waiting for a process failed (Windows error {}).",
+                    unsafe { GetLastError() }
+                )),
+                other => Err(format!("Unexpected process wait result: {other}.")),
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = timeout;
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn with_processes(
+    mut visitor: impl FnMut(&PROCESSENTRY32W) -> Result<bool, String>,
+) -> Result<(), String> {
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "Could not snapshot processes (Windows error {}).",
+            unsafe { GetLastError() }
+        ));
+    }
+    let snapshot = Handle(raw);
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+    if unsafe { Process32FirstW(snapshot.0, &mut entry) } == 0 {
+        return Ok(());
+    }
+    loop {
+        if !visitor(&entry)? {
+            break;
+        }
+        if unsafe { Process32NextW(snapshot.0, &mut entry) } == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn process_name(entry: &PROCESSENTRY32W) -> String {
+    let len = entry
+        .szExeFile
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(entry.szExeFile.len());
+    String::from_utf16_lossy(&entry.szExeFile[..len])
+}
+
+pub fn find_process_by_name(target_name: &str) -> Result<Option<ProcessIdentity>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let target = target_name.to_lowercase();
+        let mut found = None;
+        with_processes(|entry| {
+            if process_name(entry).to_lowercase() == target {
+                if let Some(identity) = identify_process(entry.th32ProcessID)? {
+                    found = Some(identity);
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        Ok(found)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = target_name;
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn path_key(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy();
+    text.strip_prefix("\\\\?\\").unwrap_or(&text).to_lowercase()
+}
+
+#[cfg(target_os = "windows")]
+fn process_details(pid: u32) -> Result<Option<(PathBuf, u64)>, String> {
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        let error = unsafe { GetLastError() };
+        if error == ERROR_INVALID_PARAMETER {
+            return Ok(None);
+        }
+        return Err(format!(
+            "Could not query process {pid} (Windows error {error})."
+        ));
+    }
+    let handle = Handle(raw);
+    let started = creation_time(handle.0)?;
+    let mut buffer = vec![0u16; 32_768];
+    let mut size = buffer.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle.0, 0, buffer.as_mut_ptr(), &mut size) };
+    if ok == 0 {
+        return Err(format!(
+            "Could not read the executable path for process {pid} (Windows error {}).",
+            unsafe { GetLastError() }
+        ));
+    }
+    buffer.truncate(size as usize);
+    Ok(Some((
+        PathBuf::from(String::from_utf16_lossy(&buffer)),
+        started,
+    )))
+}
+
+pub fn process_matches(identity: ProcessIdentity, path: &Path) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let Some((actual, started)) = process_details(identity.pid)? else {
+            return Ok(false);
+        };
+        Ok(started == identity.creation_time && path_key(&actual) == path_key(path))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (identity, path);
+        Ok(false)
+    }
+}
+
+/// Finds a process by canonical executable path, using the filename only as a fast prefilter.
+pub fn find_process_by_path(path: &Path) -> Result<Option<ProcessIdentity>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let resolved = std::fs::canonicalize(path)
+            .map_err(|e| format!("Could not resolve {}: {e}", path.display()))?;
+        let target_key = path_key(&resolved);
+        let Some(target_name) = resolved.file_name().and_then(|n| n.to_str()) else {
+            return Ok(None);
+        };
+        let target_name = target_name.to_lowercase();
+        let mut found = None;
+
+        with_processes(|entry| {
+            if process_name(entry).to_lowercase() != target_name {
+                return Ok(true);
+            }
+            let pid = entry.th32ProcessID;
+            let Some((actual, started)) = process_details(pid)? else {
+                return Ok(true);
+            };
+            if path_key(&actual) == target_key {
+                found = Some(ProcessIdentity {
+                    pid,
+                    creation_time: started,
+                });
+                return Ok(false);
+            }
+            Ok(true)
+        })?;
+        Ok(found)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
+/// Starts a tool directly and returns its start identity and canonical path.
+pub fn spawn_tool(path: &Path, args: &[&str]) -> Result<(ProcessIdentity, PathBuf), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|e| format!("Could not resolve {}: {e}", path.display()))?;
+        let work_dir = canonical.parent().unwrap_or_else(|| Path::new("."));
+        let mut child = hidden_command(&canonical)
+            .current_dir(work_dir)
+            .args(args)
+            .spawn()
+            .map_err(|e| format!("Could not start {}: {e}", canonical.display()))?;
+        let pid = child.id();
+        let identity = match identify_process(pid) {
+            Ok(Some(identity)) => identity,
+            Ok(None) => {
+                let _ = child.wait();
+                return Err(format!("{} exited during startup.", canonical.display()));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Could not identify the started tool: {e}"));
+            }
+        };
+        // Dropping a Windows Child closes our handle; it does not terminate the tool.
+        Ok((identity, canonical))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (path, args);
+        Err("Overlay tools are only supported on Windows.".to_string())
+    }
+}
+
+/// Kills a process tree and verifies the original process handle was signaled.
+pub fn kill_process_tree(identity: ProcessIdentity, timeout: Duration) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let pid = identity.pid;
+        let Some(wait_handle) = ProcessWaitHandle::open(identity)? else {
+            // The original exited, or its PID was reused; never signal the replacement.
+            return Ok(());
+        };
+        let output = hidden_command("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .output()
+            .map_err(|e| format!("Could not run taskkill for PID {pid}: {e}"))?;
+
+        if !output.status.success() {
+            if matches!(wait_handle.wait(Duration::ZERO), Ok(true)) {
+                return Ok(());
+            }
+            let details = output_details(&output);
+            return Err(format!(
+                "taskkill failed for PID {pid}: {}",
+                if details.is_empty() {
+                    "No error details were provided.".to_string()
+                } else {
+                    details
+                }
+            ));
+        }
+
+        if wait_handle.wait(timeout)? {
+            Ok(())
+        } else {
+            Err(format!("Process {pid} did not exit within {timeout:?}."))
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (identity, timeout);
+        Err("Force kill is only supported on Windows.".to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+type NtProcessFn = unsafe extern "system" fn(HANDLE) -> i32;
+
+#[cfg(target_os = "windows")]
+fn call_nt_process_fn(
+    identity: ProcessIdentity,
+    fn_name: &[u8],
+    operation: &str,
+) -> Result<bool, String> {
+    let pid = identity.pid;
+    let module_name: Vec<u16> = "ntdll.dll".encode_utf16().chain(Some(0)).collect();
+    let module = unsafe { GetModuleHandleW(module_name.as_ptr()) };
+    if module.is_null() {
+        return Err("ntdll.dll is not loaded.".to_string());
+    }
+    let procedure = unsafe { GetProcAddress(module, fn_name.as_ptr()) }
+        .ok_or_else(|| format!("Could not locate {operation}."))?;
+    let function: NtProcessFn = unsafe { std::mem::transmute(procedure as *const c_void) };
+
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if raw.is_null() {
+        let error = unsafe { GetLastError() };
+        if error == ERROR_INVALID_PARAMETER {
+            return Ok(false);
+        }
+        return Err(format!(
+            "Could not open process {pid} (Windows error {error})."
+        ));
+    }
+    let handle = Handle(raw);
+    if creation_time(handle.0)? != identity.creation_time {
+        return Ok(false);
+    }
+    let status = unsafe { function(handle.0) };
+    if status == 0 {
+        Ok(true)
+    } else {
+        Err(format!(
+            "{operation} failed for PID {pid} (NTSTATUS 0x{:08x}).",
+            status as u32
+        ))
+    }
+}
+
+/// Returns Ok(false) when the process no longer exists.
+pub fn suspend_process(identity: ProcessIdentity) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        call_nt_process_fn(identity, b"NtSuspendProcess\0", "Suspend")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = identity;
+        Ok(false)
+    }
+}
+
+/// Returns Ok(false) when the process no longer exists.
+pub fn resume_process(identity: ProcessIdentity) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        call_nt_process_fn(identity, b"NtResumeProcess\0", "Resume")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = identity;
+        Ok(false)
+    }
+}
+
+pub fn show_startup_error(message: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let text: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+        let title: Vec<u16> = "T-BAR could not start"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    eprintln!("T-BAR could not start: {message}");
+}
 
 #[cfg(target_os = "windows")]
 pub fn get_foreground_hwnd() -> isize {
@@ -41,8 +616,7 @@ pub fn restore_foreground_hwnd(hwnd_val: isize) {
         return;
     }
     unsafe {
-        let hwnd = hwnd_val as HWND;
-        let _ = SetForegroundWindow(hwnd);
+        SetForegroundWindow(hwnd_val as HWND);
     }
 }
 
@@ -54,9 +628,11 @@ pub fn show_bar_and_focus(hwnd_val: isize) {
     unsafe {
         let hwnd = hwnd_val as HWND;
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let new_style = ex_style | (WS_EX_TOOLWINDOW as isize) | (WS_EX_TOPMOST as isize);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
-
+        SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            ex_style | (WS_EX_TOOLWINDOW as isize) | (WS_EX_TOPMOST as isize),
+        );
         ShowWindow(hwnd, SW_SHOW);
         SetWindowPos(
             hwnd,
@@ -67,172 +643,26 @@ pub fn show_bar_and_focus(hwnd_val: isize) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
         );
-        let _ = SetForegroundWindow(hwnd);
+        SetForegroundWindow(hwnd);
     }
 }
 
 #[cfg(target_os = "windows")]
 pub fn hide_bar_hard(hwnd_val: isize) {
-    if hwnd_val == 0 {
-        return;
-    }
-    unsafe {
-        ShowWindow(hwnd_val as HWND, SW_HIDE);
-    }
-}
-
-#[cfg(target_os = "windows")]
-type NtProcessFn = unsafe extern "system" fn(*mut c_void) -> i32;
-
-#[cfg(target_os = "windows")]
-fn call_nt_process_fn(pid: u32, fn_name: &[u8]) -> bool {
-    unsafe {
-        let ntdll_w: Vec<u16> = "ntdll.dll".encode_utf16().chain(std::iter::once(0)).collect();
-        let hmod = LoadLibraryW(ntdll_w.as_ptr());
-        if hmod.is_null() {
-            return false;
+    if hwnd_val != 0 {
+        unsafe {
+            ShowWindow(hwnd_val as HWND, SW_HIDE);
         }
-        let Some(proc) = GetProcAddress(hmod, fn_name.as_ptr()) else {
-            return false;
-        };
-        let func: NtProcessFn = std::mem::transmute(proc as *const c_void);
-
-        let handle = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
-        if handle.is_null() {
-            return false;
-        }
-        let status = func(handle);
-        CloseHandle(handle);
-        status == 0
     }
-}
-
-#[cfg(target_os = "windows")]
-pub fn suspend_process(pid: u32) -> bool {
-    call_nt_process_fn(pid, b"NtSuspendProcess\0")
-}
-
-#[cfg(target_os = "windows")]
-pub fn resume_process(pid: u32) -> bool {
-    call_nt_process_fn(pid, b"NtResumeProcess\0")
-}
-
-#[cfg(target_os = "windows")]
-pub fn find_process_id_by_name(target_name: &str) -> Option<u32> {
-    let target_lower = target_name.to_lowercase();
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-
-        if Process32FirstW(snapshot, &mut entry) != 0 {
-            loop {
-                let len = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
-                if name == target_lower {
-                    let pid = entry.th32ProcessID;
-                    CloseHandle(snapshot);
-                    return Some(pid);
-                }
-                if Process32NextW(snapshot, &mut entry) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snapshot);
-    }
-    None
-}
-
-/// Returns (msi_afterburner_running, rtss_running)
-pub fn get_overlay_tools_status() -> (bool, bool) {
-    #[cfg(target_os = "windows")]
-    {
-        let msi = find_process_id_by_name("MSIAfterburner.exe").is_some();
-        let rtss = find_process_id_by_name("RTSS.exe").is_some();
-        return (msi, rtss);
-    }
-    #[cfg(not(target_os = "windows"))]
-    (false, false)
-}
-
-fn start_process_shell(path: &std::path::Path, args: Option<&str>) -> Result<(), String> {
-    let work_dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let script = if args.is_some() {
-        "Start-Process -FilePath $env:APP_EXE -WorkingDirectory $env:APP_DIR -ArgumentList $env:APP_ARGS"
-    } else {
-        "Start-Process -FilePath $env:APP_EXE -WorkingDirectory $env:APP_DIR"
-    };
-
-    let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
-        .env("APP_EXE", path.to_string_lossy().as_ref())
-        .env("APP_DIR", work_dir.to_string_lossy().as_ref())
-        .creation_flags(CREATE_NO_WINDOW);
-
-    if let Some(a) = args {
-        cmd.env("APP_ARGS", a);
-    }
-
-    let status = cmd.status().map_err(|e| format!("Failed to start app: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("Windows could not start {}", path.display()))
-    }
-}
-
-#[cfg(target_os = "windows")]
-pub fn ensure_afterburner_running(afterburner_path: String) {
-    if afterburner_path.trim().is_empty() {
-        return;
-    }
-    if find_process_id_by_name("MSIAfterburner.exe").is_some() {
-        return;
-    }
-    let path = std::path::PathBuf::from(&afterburner_path);
-    if !path.exists() {
-        return;
-    }
-
-    thread::spawn(move || {
-        let _ = start_process_shell(&path, Some("-m"));
-    });
-}
-
-pub fn close_afterburner_and_rtss() {
-    for exe in ["RTSS.exe", "MSIAfterburner.exe"] {
-        let _ = Command::new("taskkill")
-            .args(["/IM", exe, "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-}
-
-#[cfg(target_os = "windows")]
-pub fn send_ctrl_q() -> Result<(), String> {
-    let vk_q: u16 = b'Q' as u16;
-    send_single_key(VK_CONTROL, 0)?;
-    thread::sleep(Duration::from_millis(20));
-    send_single_key(vk_q, 0)?;
-    thread::sleep(Duration::from_millis(45));
-    send_single_key(vk_q, KEYEVENTF_KEYUP)?;
-    thread::sleep(Duration::from_millis(20));
-    send_single_key(VK_CONTROL, KEYEVENTF_KEYUP)?;
-    Ok(())
 }
 
 #[cfg(target_os = "windows")]
 fn send_single_key(vk: u16, flags: u32) -> Result<(), String> {
     unsafe {
         let scan = MapVirtualKeyW(vk as u32, 0) as u16;
+        if scan == 0 {
+            return Err(format!("Could not map virtual key {vk}."));
+        }
         let input = INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
@@ -245,10 +675,86 @@ fn send_single_key(vk: u16, flags: u32) -> Result<(), String> {
                 },
             },
         };
-        let sent = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-        if sent == 0 {
-            return Err("SendInput blocked".to_string());
+        if SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 0 {
+            return Err(format!("SendInput failed for key {vk}."));
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub fn send_ctrl_q() -> Result<(), String> {
+    let vk_q = b'Q' as u16;
+    send_single_key(VK_CONTROL, 0)?;
+    let mut first_error = None;
+
+    thread::sleep(Duration::from_millis(20));
+    if let Err(e) = send_single_key(vk_q, 0) {
+        first_error = Some(e);
+    }
+    thread::sleep(Duration::from_millis(45));
+    if let Err(e) = send_single_key(vk_q, KEYEVENTF_KEYUP) {
+        if first_error.is_none() {
+            first_error = Some(e);
+        }
+    }
+    thread::sleep(Duration::from_millis(20));
+    if let Err(e) = send_single_key(VK_CONTROL, KEYEVENTF_KEYUP) {
+        if first_error.is_none() {
+            first_error = Some(e);
+        }
+    }
+
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn send_ctrl_q() -> Result<(), String> {
+    Err("OSD hotkeys are only supported on Windows.".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_args;
+
+    #[test]
+    fn parses_plain_and_quoted_arguments() {
+        assert_eq!(
+            parse_args(r#""C:\My Saves\slot 1.sav" --player "Player One""#).unwrap(),
+            ["C:\\My Saves\\slot 1.sav", "--player", "Player One"]
+        );
+        assert_eq!(
+            parse_args("  -fullscreen   -dx12  ").unwrap(),
+            ["-fullscreen", "-dx12"]
+        );
+        assert!(parse_args("   ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn preserves_empty_escaped_and_trailing_backslash_arguments() {
+        assert_eq!(
+            parse_args(r#"--literal \"quoted\" --empty """#).unwrap(),
+            ["--literal", "\"quoted\"", "--empty", ""]
+        );
+        assert_eq!(
+            parse_args(r#""C:\Games\\" next"#).unwrap(),
+            ["C:\\Games\\", "next"]
+        );
+    }
+
+    #[test]
+    fn follows_c_runtime_whitespace_and_escaped_quote_rules() {
+        assert_eq!(parse_args("one\ttwo").unwrap(), ["one", "two"]);
+        assert_eq!(parse_args("one\u{a0}two").unwrap(), ["one\u{a0}two"]);
+        assert_eq!(parse_args(r#""a""b""#).unwrap(), [r#"a"b"#]);
+    }
+
+    #[test]
+    fn rejects_unclosed_quotes_and_null_characters() {
+        assert!(parse_args("--name \"unfinished").is_err());
+        assert!(parse_args("bad\0arg").is_err());
+    }
 }
