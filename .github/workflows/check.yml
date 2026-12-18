@@ -9,7 +9,10 @@ permissions:
 
 jobs:
   javascript:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -17,7 +20,21 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run check
+      - name: JavaScript checks
+        shell: bash
+        run: npm run check 2>&1 | tee test-output.log
+      - name: Annotate test failures
+        if: failure()
+        shell: bash
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            if (fs.existsSync("test-output.log")) {
+              const output = fs.readFileSync("test-output.log", "utf8").slice(-14000);
+              const escaped = output.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+              console.log("::error title=JavaScript test output::" + escaped);
+            }
+          '
 
   windows-backend:
     runs-on: windows-latest
