@@ -8,7 +8,7 @@
 | Check | Result |
 |---|---|
 | `npm run check` (syntax + 41 tests) | ✅ passes, 0 failures (after the fixes below) |
-| Static review of all Rust | ✅ done (no toolchain / no Windows in this sandbox, so `cargo test` could not be run — Rust items below are from code + upstream API/doc verification) |
+| Static review of all Rust | ✅ done (no toolchain in this sandbox; the Windows CI job compiles and tests the fixed code) |
 | Runtime simulation of `src/main.js` in a VM (same harness style as `tests/`), with an **async** `confirm` | ❌ reproduced bug #1 — now covered by a regression test |
 | Upstream verification of Tauri/plugin behaviour used in the analysis | ✅ `tauri-plugin-dialog` 2.9.0 (= `Cargo.lock`), `tauri` 2.13.1 docs/macros |
 
@@ -59,7 +59,9 @@ Every item below was fixed on this branch except §2, which the maintainer expli
 
 - `npm run check`: **41 tests, 0 failures** (was 36). New tests: async remove confirm (cancel/confirm), stale executable pick, reopen-during-launch race, force-kill confirm text.
 - Each new JavaScript regression test was mutation-checked: reverting the fix makes the test fail.
-- Rust changes are reviewed but **not compiled here** (no Rust toolchain and no Windows in this sandbox); `cargo test --locked` on the Windows CI job is the first real compile of them.
+- The Rust changes were **compiled and tested on Windows** by the `windows-backend` CI job (`cargo test --locked`), which also runs the two new Rust unit tests (icon pruning, protected process names). Three compile errors in the first CI run (a broken builder chain, `SetFocus` imported from the wrong `windows-sys` module, and a temporary-borrow in `get_osd_state`) were fixed before the final green run.
+- The CI job now annotates the tail of the Rust log on failure, so a compile error is readable from the pull request instead of only from the Actions log.
+- The hardened CSP matches the policy published in the Tauri documentation (`connect-src ipc: http://ipc.localhost`, `img-src 'self' asset: http://asset.localhost`). It is the one change here that still deserves a manual smoke test in a real build.
 
 ---
 
