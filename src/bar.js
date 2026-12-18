@@ -1,3 +1,4 @@
+import { barNavigationTarget, barZoneItems } from "./bar_navigation.js";
 import { formatHours, formatTimerHMS } from "./utils.js";
 
 const { invoke, convertFileSrc } = window.__TAURI__.core;
@@ -25,7 +26,10 @@ let statusPollInFlight = false;
 // null | { mode: "kill" } | { mode: "switch", targetGameId, targetGameName }
 let confirmState = null;
 
+let focusZone = "games";
 let focusIndex = 0;
+const zoneFocusIndices = { games: 0, actions: 0 };
+let confirmReturnFocus = null;
 let navItems = [];
 let statusTimerId = null;
 let audioCtx = null;
@@ -220,6 +224,7 @@ function renderGames() {
 }
 
 function showConfirmCard(stateObj) {
+  confirmReturnFocus = { zone: focusZone, index: focusIndex };
   confirmState = stateObj;
   const titleEl = document.getElementById("confirmTitle");
   const subEl = document.getElementById("confirmSub");
@@ -247,6 +252,12 @@ function showConfirmCard(stateObj) {
 
 function closeConfirmCard() {
   confirmState = null;
+  if (confirmReturnFocus) {
+    focusZone = confirmReturnFocus.zone;
+    focusIndex = confirmReturnFocus.index;
+    zoneFocusIndices[focusZone] = focusIndex;
+    confirmReturnFocus = null;
+  }
   confirmView.classList.add("hidden");
   normalView.classList.remove("hidden");
   shell.classList.remove("danger-mode");
@@ -254,16 +265,33 @@ function closeConfirmCard() {
   rebuildNav();
 }
 
+function gameNavItems() {
+  return Array.from(document.querySelectorAll("#gamesStrip .game-tile.nav-item"));
+}
+
+function actionNavItems() {
+  return Array.from(document.querySelectorAll("#actionsStrip .nav-item")).filter(
+    (el) => !el.classList.contains("hidden")
+  );
+}
+
 function rebuildNav() {
   if (confirmState) {
     navItems = Array.from(document.querySelectorAll(".confirm-nav"));
   } else {
-    navItems = Array.from(document.querySelectorAll(".nav-item")).filter(
-      (el) => !el.classList.contains("hidden")
-    );
+    const games = gameNavItems();
+    const actions = actionNavItems();
+    if (focusZone === "games" && games.length === 0 && actions.length > 0) {
+      focusZone = "actions";
+    } else if (focusZone === "actions" && actions.length === 0 && games.length > 0) {
+      focusZone = "games";
+    }
+    navItems = barZoneItems(focusZone, games, actions);
+    focusIndex = zoneFocusIndices[focusZone] ?? focusIndex;
   }
   if (navItems.length === 0) {
     focusIndex = 0;
+    applyFocusVisual();
     return;
   }
   focusIndex = Math.max(0, Math.min(focusIndex, navItems.length - 1));
@@ -272,6 +300,9 @@ function rebuildNav() {
 
 function applyFocusVisual() {
   document.querySelectorAll(".nav-item, .confirm-nav").forEach((el) => el.classList.remove("focused"));
+  if (!confirmState && (focusZone === "games" || focusZone === "actions")) {
+    zoneFocusIndices[focusZone] = focusIndex;
+  }
   const current = navItems[focusIndex];
   if (current) {
     current.classList.add("focused");
@@ -279,15 +310,71 @@ function applyFocusVisual() {
   }
 }
 
-function moveFocus(delta) {
-  if (navItems.length === 0) return;
-  focusIndex = (focusIndex + delta + navItems.length) % navItems.length;
+function moveConfirmFocus(delta) {
+  const step = Math.sign(delta) || 0;
+  if (step === 0 || navItems.length < 2) return;
+  const next = (focusIndex + step + navItems.length) % navItems.length;
+  if (next === focusIndex) return;
+  focusIndex = next;
   applyFocusVisual();
   playCue("move");
 }
 
+function navigateBar(direction, delta) {
+  if (confirmState) {
+    if (direction === "vertical") moveConfirmFocus(delta);
+    return;
+  }
+
+  const games = gameNavItems();
+  const actions = actionNavItems();
+  const target = barNavigationTarget({
+    zone: focusZone,
+    index: focusIndex,
+    direction,
+    delta,
+    gameCount: games.length,
+    actionCount: actions.length,
+    preferredGameIndex: zoneFocusIndices.games,
+    preferredActionIndex: zoneFocusIndices.actions,
+  });
+  if (target.zone === focusZone && target.index === focusIndex) return;
+  focusZone = target.zone;
+  focusIndex = target.index;
+  zoneFocusIndices[focusZone] = focusIndex;
+  navItems = barZoneItems(focusZone, games, actions);
+  applyFocusVisual();
+  playCue("move");
+}
+
+function focusElement(el) {
+  if (confirmState) {
+    const index = navItems.indexOf(el);
+    if (index >= 0) {
+      focusIndex = index;
+      applyFocusVisual();
+    }
+    return;
+  }
+
+  const zone = el.classList.contains("game-tile")
+    ? "games"
+    : el.closest("#actionsStrip")
+      ? "actions"
+      : null;
+  if (!zone) return;
+  focusZone = zone;
+  rebuildNav();
+  const index = navItems.indexOf(el);
+  if (index >= 0) {
+    focusIndex = index;
+    applyFocusVisual();
+  }
+}
+
 async function activateItem(el) {
   if (!el) return;
+  focusElement(el);
   const action = el.dataset.action;
 
   if (action === "launch") {
@@ -451,20 +538,20 @@ async function closeBar() {
   if (btn) btn.addEventListener("click", () => activateItem(btn));
 });
 
-// Keyboard navigation (confirm card responds to Up/Down ONLY)
+// Keyboard and controller share spatial navigation; confirm cards use Up/Down only.
 window.addEventListener("keydown", (e) => {
   if (e.key === "ArrowUp") {
     e.preventDefault();
-    moveFocus(-1);
+    navigateBar("vertical", -1);
   } else if (e.key === "ArrowDown") {
     e.preventDefault();
-    moveFocus(1);
+    navigateBar("vertical", 1);
   } else if (e.key === "ArrowLeft") {
     e.preventDefault();
-    if (!confirmState) moveFocus(-1);
+    navigateBar("horizontal", -1);
   } else if (e.key === "ArrowRight") {
     e.preventDefault();
-    if (!confirmState) moveFocus(1);
+    navigateBar("horizontal", 1);
   } else if (e.key === "Enter" || e.key === " ") {
     e.preventDefault();
     activateItem(navItems[focusIndex]);
@@ -478,12 +565,16 @@ window.addEventListener("keydown", (e) => {
 listen("bar-opened", async () => {
   isClosing = false;
   confirmState = null;
+  confirmReturnFocus = null;
   confirmView.classList.add("hidden");
   normalView.classList.remove("hidden");
   shell.classList.remove("closing", "danger-mode");
   await refreshAll();
+  focusZone = "games";
   focusIndex = 0;
-  applyFocusVisual();
+  zoneFocusIndices.games = 0;
+  zoneFocusIndices.actions = 0;
+  rebuildNav();
   startStatusClock();
   requestAnimationFrame(() => {
     shell.classList.add("open");
@@ -492,11 +583,8 @@ listen("bar-opened", async () => {
 });
 
 listen("bar-close", () => closeBar());
-listen("bar-nav", (e) => {
-  if (confirmState) return; // Force Kill / Switch uses Up/Down ONLY
-  moveFocus(Number(e.payload) || 0);
-});
-listen("bar-nav-y", (e) => moveFocus(Number(e.payload) || 0));
+listen("bar-nav", (e) => navigateBar("horizontal", Number(e.payload) || 0));
+listen("bar-nav-y", (e) => navigateBar("vertical", Number(e.payload) || 0));
 listen("bar-select", () => activateItem(navItems[focusIndex]));
 listen("library-updated", () => refreshAll());
 listen("game-state-changed", (e) => {
