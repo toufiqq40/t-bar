@@ -1,10 +1,11 @@
+use crate::launch_plan::LaunchPlan;
 use crate::overlay::OverlayManager;
-use crate::session_clock::SessionClock;
+use crate::session_clock::{HandoffTimer, SessionClock};
 use crate::state::{unix_now, AppState, Settings};
 use crate::windows_ops::{self, ProcessIdentity, ProcessWaitHandle};
 use serde::Serialize;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -14,6 +15,8 @@ use tauri::{AppHandle, Emitter, Manager};
 const AUTO_CLOSE_DELAY: Duration = Duration::from_secs(60);
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 const FINALIZE_ATTEMPTS: usize = 3;
+const HANDOFF_POLL: Duration = Duration::from_millis(200);
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveSessionInfo {
@@ -42,8 +45,23 @@ struct RunningGame {
     game_id: String,
     game_name: String,
     identity: ProcessIdentity,
+    // Once handed off, retain the launcher identity for Force Kill cleanup.
+    bootstrap_identity: Option<ProcessIdentity>,
+    bootstrap_suspended: bool,
+    pending_exe: Option<PathBuf>,
+    handoff_wait: Option<ProcessWaitHandle>,
     exited: bool,
     clock: SessionClock,
+}
+
+impl RunningGame {
+    fn publish_handoff(&mut self, identity: ProcessIdentity, wait: ProcessWaitHandle) {
+        self.bootstrap_identity = Some(self.identity);
+        self.bootstrap_suspended = self.clock.is_suspended();
+        self.identity = identity;
+        self.pending_exe = None;
+        self.handoff_wait = Some(wait);
+    }
 }
 
 pub struct ProcessManager {
@@ -79,8 +97,9 @@ impl ProcessManager {
         })
     }
 
-    pub fn suspend_active_if_running(&self) -> Result<bool, String> {
+    pub fn suspend_active_if_running(&self, app: &AppHandle) -> Result<bool, String> {
         let _lifecycle = self.lifecycle.lock().map_err(|e| e.to_string())?;
+        handoff_if_ready(app, self, None)?;
         let mut current = self.current.lock().map_err(|e| e.to_string())?;
         let Some(game) = current.as_mut() else {
             return Ok(false);
@@ -112,6 +131,7 @@ impl ProcessManager {
 /// Returns Ok(false) if the game was not suspended or had already exited.
 /// On error, the clock remains suspended so a later call can retry the same process identity.
 fn resume_game(game: &mut RunningGame) -> Result<bool, String> {
+    resume_bootstrap(game)?;
     if game.exited || !game.clock.is_suspended() {
         return Ok(false);
     }
@@ -121,6 +141,22 @@ fn resume_game(game: &mut RunningGame) -> Result<bool, String> {
     } else {
         Ok(false)
     }
+}
+
+/// If handoff happened while the overlay was open, both processes were paused.
+/// Keep each resume idempotent so a failure can be retried without extra resumes.
+fn resume_bootstrap(game: &mut RunningGame) -> Result<(), String> {
+    if game.bootstrap_suspended {
+        if let Some(identity) = game.bootstrap_identity {
+            if let Some(wait) = ProcessWaitHandle::open(identity)? {
+                if !wait.wait(Duration::ZERO)? {
+                    windows_ops::resume_process(identity)?;
+                }
+            }
+        }
+        game.bootstrap_suspended = false;
+    }
+    Ok(())
 }
 
 fn emit_error(app: &AppHandle, message: impl Into<String>) {
@@ -159,6 +195,9 @@ fn finalize_locked(app: &AppHandle, pm: &ProcessManager, session_id: u64) -> Res
         if game.session_id != session_id {
             return Ok(false);
         }
+        // The target can be killed externally while the overlay is open.
+        // Never leave its bootstrap paused after dropping this session.
+        resume_bootstrap(game)?;
         game.clock.finish_at(Instant::now());
         (game.game_id.clone(), game.clock.elapsed().as_secs())
     };
@@ -278,38 +317,19 @@ fn finalize_with_retry(app: &AppHandle, session_id: u64) {
 fn launch_game_locked(
     app: &AppHandle,
     pm: &ProcessManager,
-    game_id: String,
+    plan: LaunchPlan,
 ) -> Result<ActiveSessionInfo, String> {
     if pm.current.lock().map_err(|e| e.to_string())?.is_some() {
         return Err("A game is already running.".to_string());
     }
-
-    let data = data_snapshot(app)?;
-    let game = data
-        .games
-        .iter()
-        .find(|g| g.id == game_id)
-        .cloned()
-        .ok_or_else(|| "Game not found.".to_string())?;
-    let exe_path = PathBuf::from(&game.exe_path);
-    if !exe_path.is_file() {
-        return Err(format!("Executable not found: {}", game.exe_path));
-    }
-    let work_dir = if game.working_dir.trim().is_empty() {
-        exe_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf()
-    } else {
-        PathBuf::from(game.working_dir.trim())
-    };
-    if !work_dir.is_dir() {
-        return Err(format!(
-            "Working directory not found: {}",
-            work_dir.display()
-        ));
-    }
-    let args = windows_ops::parse_args(&game.args)?;
+    let LaunchPlan {
+        game,
+        settings,
+        exe_path,
+        work_dir,
+        args,
+        tracked_exe,
+    } = plan;
 
     let mut child = Command::new(&exe_path)
         .current_dir(&work_dir)
@@ -366,40 +386,214 @@ fn launch_game_locked(
         game_id: game.id.clone(),
         game_name: game.name.clone(),
         identity,
+        bootstrap_identity: None,
+        bootstrap_suspended: false,
+        pending_exe: tracked_exe.clone(),
+        handoff_wait: None,
         exited: false,
         clock: SessionClock::new(started_at),
     });
 
-    ensure_overlay_tools(app, &data.settings);
+    ensure_overlay_tools(app, &settings);
     let _ = app.emit("game-state-changed", info.clone());
 
     let app_clone = app.clone();
-    thread::spawn(move || match child.wait() {
-        Ok(_) => finalize_with_retry(&app_clone, session_id),
-        Err(e) => emit_error(
-            &app_clone,
-            format!("Lost track of game process {pid}: {e}. Use Force Kill to reconcile it."),
-        ),
+    thread::spawn(move || {
+        if tracked_exe.is_some() {
+            monitor_handoff(&app_clone, session_id, child);
+        } else {
+            match child.wait() {
+                Ok(_) => finalize_with_retry(&app_clone, session_id),
+                Err(e) => emit_error(
+                    &app_clone,
+                    format!(
+                        "Lost track of game process {pid}: {e}. Use Force Kill to reconcile it."
+                    ),
+                ),
+            }
+        }
     });
     Ok(info)
+}
+
+/// Caller holds lifecycle. A handoff never attaches by filename alone and the
+/// wait handle pins the target identity before it is published to the UI.
+fn handoff_if_ready(
+    app: &AppHandle,
+    pm: &ProcessManager,
+    expected_session: Option<u64>,
+) -> Result<Option<ProcessWaitHandle>, String> {
+    let mut current = pm.current.lock().map_err(|e| e.to_string())?;
+    let Some(game) = current.as_mut() else {
+        return Ok(None);
+    };
+    if expected_session.is_some_and(|id| id != game.session_id) || game.exited {
+        return Ok(None);
+    }
+    let Some(path) = game.pending_exe.as_ref() else {
+        return Ok(if expected_session.is_some() {
+            game.handoff_wait.take()
+        } else {
+            None
+        });
+    };
+    let Some(identity) = windows_ops::find_process_by_path(path)? else {
+        return Ok(None);
+    };
+    let Some(wait) = ProcessWaitHandle::open(identity)? else {
+        return Ok(None);
+    };
+    // Transfer an overlay pause too. Keep the bootstrap paused until close;
+    // resume_bootstrap tracks its resume separately, including error retries.
+    if game.clock.is_suspended() && !windows_ops::suspend_process(identity)? {
+        return Ok(None);
+    }
+    game.publish_handoff(identity, wait);
+    // A pause/kill call can discover the target before the monitor does. Keep
+    // its handle pinned until the monitor takes ownership of the wait.
+    let result = if expected_session.is_some() {
+        game.handoff_wait.take()
+    } else {
+        None
+    };
+    drop(current);
+    let _ = app.emit("game-state-changed", pm.info()?);
+    Ok(result)
+}
+
+/// A bootstrap may exit before its game appears. Keep the session alive while
+/// looking for the configured executable, then wait for that process, not the
+/// launcher. A failed handoff is reported rather than silently ending playtime.
+fn monitor_handoff(app: &AppHandle, session_id: u64, mut child: Child) {
+    let mut deadline = HandoffTimer::new(Instant::now());
+    let mut last_error = None;
+    loop {
+        thread::sleep(HANDOFF_POLL);
+        let pm = app.state::<ProcessManager>();
+        let outcome = (|| -> Result<Option<ProcessWaitHandle>, String> {
+            let _lifecycle = pm.lifecycle.lock().map_err(|e| e.to_string())?;
+            {
+                let current = pm.current.lock().map_err(|e| e.to_string())?;
+                if !current
+                    .as_ref()
+                    .is_some_and(|game| game.session_id == session_id && !game.exited)
+                {
+                    // A Force Kill or switch already owns finalization.
+                    return Ok(None);
+                }
+            }
+            handoff_if_ready(app, &pm, Some(session_id))
+        })();
+        match outcome {
+            Ok(Some(wait)) => {
+                // Reap the bootstrap separately if it remains alive after handoff.
+                thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                match wait.wait(Duration::MAX) {
+                    Ok(true) => finalize_with_retry(app, session_id),
+                    Ok(false) => emit_error(app, "The actual-game wait unexpectedly timed out."),
+                    Err(e) => emit_error(
+                        app,
+                        format!(
+                            "Lost track of the actual game: {e}. Use Force Kill to reconcile it."
+                        ),
+                    ),
+                }
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                // Retry transient process-query failures without flooding dialogs.
+                if last_error.as_ref() != Some(&e) {
+                    emit_error(app, e.clone());
+                    last_error = Some(e);
+                }
+            }
+        }
+        let (still_current, suspended) = match pm.current.lock() {
+            Ok(current) => match current.as_ref() {
+                Some(game) if game.session_id == session_id && !game.exited => {
+                    (true, game.clock.is_suspended())
+                }
+                _ => (false, false),
+            },
+            Err(_) => return,
+        };
+        if !still_current {
+            return;
+        }
+        let now = Instant::now();
+        let launcher_exited = match child.try_wait() {
+            Ok(status) => status.is_some(),
+            Err(e) => {
+                emit_error(
+                    app,
+                    format!("Could not monitor the launcher: {e}. Use Force Kill to reconcile it."),
+                );
+                return;
+            }
+        };
+        if deadline.expired_at(now, launcher_exited, suspended, HANDOFF_TIMEOUT) {
+            // Serialize the timeout with handoffs discovered by pause/kill.
+            let timed_out = (|| -> Result<bool, String> {
+                let _lifecycle = pm.lifecycle.lock().map_err(|e| e.to_string())?;
+                let mut current = pm.current.lock().map_err(|e| e.to_string())?;
+                if let Some(game) = current.as_mut().filter(|game| {
+                    game.session_id == session_id && game.pending_exe.is_some() && !game.exited
+                }) {
+                    game.exited = true;
+                    game.clock.finish_at(Instant::now());
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            })();
+            match timed_out {
+                Ok(true) => {
+                    emit_error(app, "The launcher exited, but the configured actual game did not appear within 120 seconds. Check its executable path.");
+                    finalize_with_retry(app, session_id);
+                    return;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    emit_error(app, e);
+                    return;
+                }
+            }
+        }
+    }
 }
 
 pub fn launch_game(app: AppHandle, game_id: String) -> Result<ActiveSessionInfo, String> {
     let pm = app.state::<ProcessManager>();
     let _lifecycle = pm.lifecycle.lock().map_err(|e| e.to_string())?;
-    launch_game_locked(&app, &pm, game_id)
+    let plan = LaunchPlan::prepare(&data_snapshot(&app)?, &game_id)?;
+    launch_game_locked(&app, &pm, plan)
 }
 
 fn force_kill_locked(app: &AppHandle, pm: &ProcessManager) -> Result<ActiveSessionInfo, String> {
-    let (identity, session_id, exited) = {
+    // Resolve a target which may have appeared since the monitor's last tick.
+    // Do this while holding lifecycle so it cannot race a switch/finalization.
+    handoff_if_ready(app, pm, None)?;
+    let (identity, bootstrap_identity, session_id, exited) = {
         let current = pm.current.lock().map_err(|e| e.to_string())?;
         let Some(game) = current.as_ref() else {
             return Err("No active game to kill.".to_string());
         };
-        (game.identity, game.session_id, game.exited)
+        (
+            game.identity,
+            game.bootstrap_identity,
+            game.session_id,
+            game.exited,
+        )
     };
 
     if !exited {
+        // Stop the launcher first so it cannot respawn the actual game.
+        if let Some(bootstrap) = bootstrap_identity {
+            windows_ops::kill_process_tree(bootstrap, KILL_TIMEOUT)?;
+        }
         windows_ops::kill_process_tree(identity, KILL_TIMEOUT)?;
     }
     // Also retries the disk save when the process had already exited naturally.
@@ -416,10 +610,11 @@ pub fn force_kill_current(app: AppHandle) -> Result<ActiveSessionInfo, String> {
 pub fn switch_to_game(app: AppHandle, new_game_id: String) -> Result<ActiveSessionInfo, String> {
     let pm = app.state::<ProcessManager>();
     let _lifecycle = pm.lifecycle.lock().map_err(|e| e.to_string())?;
+    let plan = LaunchPlan::prepare(&data_snapshot(&app)?, &new_game_id)?;
     if pm.info()?.running {
         force_kill_locked(&app, &pm)?;
     }
-    launch_game_locked(&app, &pm, new_game_id)
+    launch_game_locked(&app, &pm, plan)
 }
 
 /// Attaches to an existing game only when its canonical executable path matches.
@@ -438,7 +633,14 @@ pub fn detect_and_attach_running_game(app: &AppHandle) -> Result<(), String> {
         .games
         .iter()
         .enumerate()
-        .map(|(index, game)| (index, PathBuf::from(&game.exe_path)))
+        .map(|(index, game)| {
+            let path = if game.tracked_exe_path.trim().is_empty() {
+                &game.exe_path
+            } else {
+                &game.tracked_exe_path
+            };
+            (index, PathBuf::from(path))
+        })
         .filter(|(_, path)| path.is_file())
         .collect();
     if candidates.is_empty() {
@@ -470,6 +672,10 @@ pub fn detect_and_attach_running_game(app: &AppHandle) -> Result<(), String> {
         game_id: game.id.clone(),
         game_name: game.name.clone(),
         identity,
+        bootstrap_identity: None,
+        bootstrap_suspended: false,
+        pending_exe: None,
+        handoff_wait: None,
         exited: false,
         clock: SessionClock::new(Instant::now()),
     });
@@ -487,4 +693,43 @@ pub fn detect_and_attach_running_game(app: &AppHandle) -> Result<(), String> {
         ),
     });
     Ok(())
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_handoff_discovered_by_pause_keeps_its_wait_handle_for_the_monitor() {
+        let identity = windows_ops::identify_process(std::process::id())
+            .unwrap()
+            .unwrap();
+        let wait = ProcessWaitHandle::open(identity).unwrap().unwrap();
+        let start = Instant::now();
+        let mut game = RunningGame {
+            session_id: 1,
+            game_id: "game".into(),
+            game_name: "Game".into(),
+            identity,
+            bootstrap_identity: None,
+            bootstrap_suspended: false,
+            pending_exe: Some(PathBuf::from("game.exe")),
+            handoff_wait: None,
+            exited: false,
+            clock: SessionClock::new(start),
+        };
+        game.clock.suspend_at(start + Duration::from_secs(10));
+        game.publish_handoff(identity, wait);
+        assert!(game.pending_exe.is_none());
+        assert_eq!(game.bootstrap_identity, Some(identity));
+        assert!(game.clock.is_suspended());
+        assert!(game.bootstrap_suspended);
+        assert_eq!(game.clock.elapsed().as_secs(), 10);
+        let monitor_wait = game
+            .handoff_wait
+            .take()
+            .expect("monitor must retain a pinned handle");
+        assert!(!monitor_wait.wait(Duration::ZERO).unwrap());
+        assert!(game.handoff_wait.is_none());
+    }
 }

@@ -41,7 +41,7 @@
       <div class="view-header">
         <div>
           <h2>Settings</h2>
-          <p class="subtitle">Saved locally in portable <code>games.json</code> next to T-BAR. OSD toggle uses <code>Ctrl + Q</code>.</p>
+          <p class="subtitle">Saved in your per-user application-data folder. OSD toggle uses <code>Ctrl + Q</code>.</p>
         </div>
       </div>
 
@@ -142,6 +142,14 @@
       <div class="field">
         <label for="gameWorkDir">Working Directory (optional)</label>
         <input type="text" id="gameWorkDir" placeholder="Leave blank to use the .exe folder" />
+      </div>
+
+      <div class="field">
+        <label for="gameTrackedExe">Actual Game Executable (optional, for launchers)</label>
+        <div class="input-with-btn">
+          <input type="text" id="gameTrackedExe" placeholder="Leave blank to track the executable above" />
+          <button class="btn" id="browseTrackedExeBtn">Browse…</button>
+        </div>
       </div>
 
       <div class="field">

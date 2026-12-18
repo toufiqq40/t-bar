@@ -372,6 +372,8 @@ code {
 .modal {
   width: 100%;
   max-width: 520px;
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
   background: #121826;
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 18px;

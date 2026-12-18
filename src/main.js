@@ -210,7 +210,10 @@ function renderGames() {
     const editBtn = document.createElement("button");
     editBtn.className = "btn small";
     editBtn.textContent = "Edit";
-    editBtn.addEventListener("click", () => openModal(game));
+    editBtn.addEventListener("click", () => {
+      const current = (appData.games || []).find((entry) => entry.id === game.id);
+      if (current) openModal(current);
+    });
 
     const delBtn = document.createElement("button");
     delBtn.className = "btn danger small";
@@ -282,12 +285,18 @@ async function pickFile(filters) {
 
 document.getElementById("browseAfterburnerBtn").addEventListener("click", async () => {
   const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
-  if (p) document.getElementById("setAfterburner").value = p;
+  if (p) {
+    document.getElementById("setAfterburner").value = p;
+    settingsDirty = true;
+  }
 });
 
 document.getElementById("browseRtssBtn").addEventListener("click", async () => {
   const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
-  if (p) document.getElementById("setRtss").value = p;
+  if (p) {
+    document.getElementById("setRtss").value = p;
+    settingsDirty = true;
+  }
 });
 
 document.getElementById("saveSettingsBtn").addEventListener("click", async () => {
@@ -314,8 +323,10 @@ document.getElementById("saveSettingsBtn").addEventListener("click", async () =>
 });
 
 const modal = document.getElementById("gameModal");
+let modalGeneration = 0;
 
 function openModal(game = null) {
+  modalGeneration += 1;
   document.getElementById("modalTitle").textContent = game ? "Edit Game" : "Add Game";
   document.getElementById("gameId").value = game ? game.id : "";
   document.getElementById("gameName").value = game ? game.name : "";
@@ -323,6 +334,7 @@ function openModal(game = null) {
   document.getElementById("gameLogo").value = game ? game.logo_path : "";
   document.getElementById("gameArgs").value = game ? game.args : "";
   document.getElementById("gameWorkDir").value = game ? game.working_dir : "";
+  document.getElementById("gameTrackedExe").value = game?.tracked_exe_path || "";
   const playtimeSeconds = game ? Number(game.playtime_seconds) || 0 : 0;
   const playtimeInput = document.getElementById("gamePlaytimeHours");
   playtimeInput.value = secondsToHoursInput(playtimeSeconds);
@@ -332,6 +344,7 @@ function openModal(game = null) {
 }
 
 function closeModal() {
+  modalGeneration += 1;
   modal.classList.add("hidden");
 }
 
@@ -362,6 +375,12 @@ document.getElementById("browseLogoBtn").addEventListener("click", async () => {
   if (p) document.getElementById("gameLogo").value = p;
 });
 
+document.getElementById("browseTrackedExeBtn").addEventListener("click", async () => {
+  const generation = modalGeneration;
+  const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
+  if (p && generation === modalGeneration) document.getElementById("gameTrackedExe").value = p;
+});
+
 document.getElementById("saveGameBtn").addEventListener("click", async () => {
   const saveBtn = document.getElementById("saveGameBtn");
   if (saveBtn.disabled) return;
@@ -373,33 +392,36 @@ document.getElementById("saveGameBtn").addEventListener("click", async () => {
   }
 
   saveBtn.disabled = true;
+  const generation = modalGeneration;
   try {
-    let logo_path = document.getElementById("gameLogo").value.trim();
-    if (!logo_path) {
-      try {
-        logo_path = await invoke("extract_exe_icon", { exePath: exe_path });
-      } catch (err) {
-        console.warn("Could not extract the executable icon; saving without one.", err);
-        logo_path = "";
-      }
-    }
-
+    // Snapshot the entire form before icon extraction yields to another modal.
     const playtimeInput = document.getElementById("gamePlaytimeHours");
+    const originalSeconds = Number(modal.dataset.originalPlaytimeSeconds ?? "0");
     const game = {
       id: document.getElementById("gameId").value,
       name,
       exe_path,
-      logo_path,
+      logo_path: document.getElementById("gameLogo").value.trim(),
       args: document.getElementById("gameArgs").value.trim(),
       working_dir: document.getElementById("gameWorkDir").value.trim(),
+      tracked_exe_path: document.getElementById("gameTrackedExe").value.trim(),
       playtime_seconds: playtimeSecondsForSave(
         playtimeInput.value,
         playtimeInput.dataset.originalValue,
-        modal.dataset.originalPlaytimeSeconds ?? "0"
+        originalSeconds
       ),
     };
-    appData = await invoke("add_or_update_game", { game });
-    closeModal();
+    const playtimeEdited = game.playtime_seconds !== originalSeconds;
+    if (!game.logo_path) {
+      try {
+        game.logo_path = await invoke("extract_exe_icon", { exePath: exe_path });
+      } catch (err) {
+        console.warn("Could not extract the executable icon; saving without one.", err);
+      }
+    }
+    if (generation !== modalGeneration) return;
+    appData = await invoke("add_or_update_game", { game, playtimeEdited });
+    if (generation === modalGeneration) closeModal();
     renderGames();
   } catch (err) {
     reportError(err);
