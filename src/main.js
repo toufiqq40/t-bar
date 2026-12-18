@@ -1,3 +1,5 @@
+import { formatHours, playtimeSecondsForSave, secondsToHoursInput } from "./utils.js";
+
 const { invoke, convertFileSrc } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const dialog = window.__TAURI__.dialog;
@@ -6,9 +8,11 @@ let appData = { games: [], settings: {} };
 let activeSession = { running: false, game_id: null, game_name: null, elapsed_seconds: 0 };
 let confirmKillArmed = false;
 let controllerIdx = 0;
+let loadGeneration = 0;
 
-function formatHours(seconds) {
-  return `${((Number(seconds) || 0) / 3600).toFixed(1)}h`;
+function reportError(err) {
+  console.error(err);
+  alert(err);
 }
 
 document.querySelectorAll(".tab").forEach((btn) => {
@@ -37,7 +41,6 @@ document.getElementById("quickSoundBtn").addEventListener("click", async () => {
     ui_volume: s.ui_volume ?? 0.6,
     afterburner_path: s.afterburner_path || "",
     rtss_path: s.rtss_path || "",
-    rtss_osd_hotkey: "Ctrl+Q",
   };
   try {
     appData.settings = await invoke("save_settings", { settings: updated });
@@ -149,11 +152,15 @@ function renderGames() {
     launchBtn.className = "btn primary small";
     launchBtn.textContent = "Launch";
     launchBtn.addEventListener("click", async () => {
+      if (launchBtn.disabled) return;
+      launchBtn.disabled = true;
       try {
         activeSession = await invoke("launch_game", { gameId: game.id });
         renderBanner();
       } catch (err) {
-        alert(err);
+        reportError(err);
+      } finally {
+        launchBtn.disabled = false;
       }
     });
 
@@ -166,9 +173,15 @@ function renderGames() {
     delBtn.className = "btn danger small";
     delBtn.textContent = "Remove";
     delBtn.addEventListener("click", async () => {
-      if (confirm(`Remove "${game.name}" from T-BAR?`)) {
+      if (!confirm(`Remove "${game.name}" from T-BAR?`)) return;
+      delBtn.disabled = true;
+      try {
         appData = await invoke("remove_game", { gameId: game.id });
         renderGames();
+      } catch (err) {
+        reportError(err);
+      } finally {
+        delBtn.disabled = false;
       }
     });
 
@@ -230,7 +243,6 @@ document.getElementById("saveSettingsBtn").addEventListener("click", async () =>
     ui_volume: Number(document.getElementById("setVolume").value) / 100,
     afterburner_path: document.getElementById("setAfterburner").value.trim(),
     rtss_path: document.getElementById("setRtss").value.trim(),
-    rtss_osd_hotkey: "Ctrl+Q",
   };
   try {
     appData.settings = await invoke("save_settings", { settings });
@@ -255,9 +267,11 @@ function openModal(game = null) {
   document.getElementById("gameLogo").value = game ? game.logo_path : "";
   document.getElementById("gameArgs").value = game ? game.args : "";
   document.getElementById("gameWorkDir").value = game ? game.working_dir : "";
-  document.getElementById("gamePlaytimeHours").value = game
-    ? ((Number(game.playtime_seconds) || 0) / 3600).toFixed(1)
-    : "0.0";
+  const playtimeSeconds = game ? Number(game.playtime_seconds) || 0 : 0;
+  const playtimeInput = document.getElementById("gamePlaytimeHours");
+  playtimeInput.value = secondsToHoursInput(playtimeSeconds);
+  playtimeInput.dataset.originalValue = playtimeInput.value;
+  modal.dataset.originalPlaytimeSeconds = String(playtimeSeconds);
   modal.classList.remove("hidden");
 }
 
@@ -280,7 +294,9 @@ document.getElementById("browseExeBtn").addEventListener("click", async () => {
       try {
         const iconPath = await invoke("extract_exe_icon", { exePath: p });
         document.getElementById("gameLogo").value = iconPath;
-      } catch (_) {}
+      } catch (err) {
+        console.warn("Could not extract the executable icon; using a placeholder.", err);
+      }
     }
   }
 });
@@ -291,6 +307,8 @@ document.getElementById("browseLogoBtn").addEventListener("click", async () => {
 });
 
 document.getElementById("saveGameBtn").addEventListener("click", async () => {
+  const saveBtn = document.getElementById("saveGameBtn");
+  if (saveBtn.disabled) return;
   const name = document.getElementById("gameName").value.trim();
   const exe_path = document.getElementById("gameExe").value.trim();
   if (!name || !exe_path) {
@@ -298,37 +316,51 @@ document.getElementById("saveGameBtn").addEventListener("click", async () => {
     return;
   }
 
-  let logo_path = document.getElementById("gameLogo").value.trim();
-  if (!logo_path) {
-    try {
-      logo_path = await invoke("extract_exe_icon", { exePath: exe_path });
-    } catch (_) {
-      logo_path = "";
-    }
-  }
-
-  const hoursVal = Math.max(0, parseFloat(document.getElementById("gamePlaytimeHours").value) || 0);
-  const game = {
-    id: document.getElementById("gameId").value,
-    name,
-    exe_path,
-    logo_path,
-    args: document.getElementById("gameArgs").value.trim(),
-    working_dir: document.getElementById("gameWorkDir").value.trim(),
-    playtime_seconds: Math.round(hoursVal * 3600),
-  };
+  saveBtn.disabled = true;
   try {
+    let logo_path = document.getElementById("gameLogo").value.trim();
+    if (!logo_path) {
+      try {
+        logo_path = await invoke("extract_exe_icon", { exePath: exe_path });
+      } catch (err) {
+        console.warn("Could not extract the executable icon; saving without one.", err);
+        logo_path = "";
+      }
+    }
+
+    const playtimeInput = document.getElementById("gamePlaytimeHours");
+    const game = {
+      id: document.getElementById("gameId").value,
+      name,
+      exe_path,
+      logo_path,
+      args: document.getElementById("gameArgs").value.trim(),
+      working_dir: document.getElementById("gameWorkDir").value.trim(),
+      playtime_seconds: playtimeSecondsForSave(
+        playtimeInput.value,
+        playtimeInput.dataset.originalValue,
+        modal.dataset.originalPlaytimeSeconds ?? "0"
+      ),
+    };
     appData = await invoke("add_or_update_game", { game });
     closeModal();
     renderGames();
   } catch (err) {
-    alert(err);
+    reportError(err);
+  } finally {
+    saveBtn.disabled = false;
   }
 });
 
 async function loadAll() {
-  appData = await invoke("get_data");
-  activeSession = await invoke("get_active_session");
+  const generation = ++loadGeneration;
+  const [data, session] = await Promise.all([
+    invoke("get_data"),
+    invoke("get_active_session"),
+  ]);
+  if (generation !== loadGeneration) return;
+  appData = data;
+  activeSession = session;
   renderGames();
   renderSettings();
   renderBanner();
@@ -352,7 +384,7 @@ listen("main-select", async () => {
     activeSession = await invoke("launch_game", { gameId: game.id });
     renderBanner();
   } catch (err) {
-    alert(err);
+    reportError(err);
   }
 });
 
@@ -360,15 +392,20 @@ listen("main-close", async () => {
   if (!modal.classList.contains("hidden")) {
     closeModal();
   } else {
-    await invoke("hide_main_window");
+    try {
+      await invoke("hide_main_window");
+    } catch (err) {
+      reportError(err);
+    }
   }
 });
 
-listen("library-updated", loadAll);
+listen("library-updated", () => loadAll().catch(reportError));
 listen("game-state-changed", (e) => {
   activeSession = e.payload || { running: false };
   renderBanner();
-  loadAll();
+  loadAll().catch(reportError);
 });
+listen("app-error", (e) => reportError(e.payload));
 
-loadAll();
+loadAll().catch(reportError);

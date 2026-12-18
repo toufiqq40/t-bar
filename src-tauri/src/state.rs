@@ -1,14 +1,15 @@
+#[cfg(target_os = "windows")]
+use crate::windows_ops::{hidden_command, output_details};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
-use std::process::Command;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GameEntry {
     pub id: String,
     pub name: String,
@@ -17,33 +18,41 @@ pub struct GameEntry {
     pub args: String,
     pub working_dir: String,
     pub playtime_seconds: u64,
-    #[serde(default)]
     pub last_played: u64,
 }
 
+impl Default for GameEntry {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            exe_path: String::new(),
+            logo_path: String::new(),
+            args: String::new(),
+            working_dir: String::new(),
+            playtime_seconds: 0,
+            last_played: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub use_24h_clock: bool,
     pub afterburner_path: String,
     pub rtss_path: String,
-    #[serde(default = "default_hotkey")]
-    pub rtss_osd_hotkey: String,
     pub ui_volume: f32,
     pub ui_muted: bool,
     pub auto_start: bool,
-}
-
-fn default_hotkey() -> String {
-    "Ctrl+Q".to_string()
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             use_24h_clock: false,
-            afterburner_path: r"C:\Users\toufiq\Desktop\softwares\MSI Afterburner\MSIAfterburner.exe".to_string(),
-            rtss_path: r"C:\Users\toufiq\Desktop\softwares\RivaTuner Statistics Server\RTSS.exe".to_string(),
-            rtss_osd_hotkey: default_hotkey(),
+            afterburner_path: String::new(),
+            rtss_path: String::new(),
             ui_volume: 0.6,
             ui_muted: false,
             auto_start: false,
@@ -52,6 +61,7 @@ impl Default for Settings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct LauncherData {
     pub games: Vec<GameEntry>,
     pub settings: Settings,
@@ -60,58 +70,122 @@ pub struct LauncherData {
 pub struct AppState {
     pub data: Mutex<LauncherData>,
     pub data_path: PathBuf,
+    pub bar_operation: Mutex<()>,
     pub bar_visible: Mutex<bool>,
     pub prev_hwnd: Mutex<isize>,
     pub osd_on: Mutex<bool>,
+    pub settings_update: Mutex<()>,
 }
 
 impl AppState {
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self, String> {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("."));
         let data_path = exe_dir.join("games.json");
-        let data = load_data(&data_path);
+        let data = load_data(&data_path)?;
 
-        Self {
+        Ok(Self {
             data: Mutex::new(data),
             data_path,
+            bar_operation: Mutex::new(()),
             bar_visible: Mutex::new(false),
             prev_hwnd: Mutex::new(0),
             osd_on: Mutex::new(true),
-        }
+            settings_update: Mutex::new(()),
+        })
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        let guard = self.data.lock().map_err(|e| e.to_string())?;
-        save_data_atomic(&self.data_path, &guard)
+    /// Applies an update to a clone and commits it only after the disk write succeeds.
+    pub fn update<R>(&self, update: impl FnOnce(&mut LauncherData) -> R) -> Result<R, String> {
+        let mut guard = self.data.lock().map_err(|e| e.to_string())?;
+        let mut next = guard.clone();
+        let result = update(&mut next);
+        save_data_atomic(&self.data_path, &next)?;
+        *guard = next;
+        Ok(result)
     }
 }
 
-pub fn load_data(path: &PathBuf) -> LauncherData {
-    if let Ok(content) = fs::read_to_string(path) {
-        if let Ok(parsed) = serde_json::from_str::<LauncherData>(&content) {
-            return parsed;
+pub fn load_data(path: &Path) -> Result<LauncherData, String> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LauncherData::default());
         }
-    }
-    LauncherData::default()
+        Err(e) => return Err(format!("Could not read {}: {e}", path.display())),
+    };
+
+    let data: LauncherData = serde_json::from_str(&content).map_err(|e| {
+        format!(
+            "Could not parse {}: {e}. Fix or back up the file and restart.",
+            path.display()
+        )
+    })?;
+    validate_data(&data).map_err(|e| {
+        format!(
+            "Invalid data in {}: {e}. Fix or back up the file and restart.",
+            path.display()
+        )
+    })?;
+    Ok(data)
 }
 
-pub fn save_data_atomic(path: &PathBuf, data: &LauncherData) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
-    let tmp_path = path.with_extension("json.tmp");
-    fs::write(&tmp_path, json.as_bytes()).map_err(|e| format!("Write temp failed: {e}"))?;
-    fs::rename(&tmp_path, path).map_err(|e| format!("Atomic rename failed: {e}"))?;
+fn validate_data(data: &LauncherData) -> Result<(), String> {
+    let mut ids = std::collections::HashSet::new();
+    for game in &data.games {
+        if game.id.trim().is_empty() || game.id.trim() != game.id {
+            return Err("every game must have an ID without surrounding whitespace.".to_string());
+        }
+        if !ids.insert(game.id.as_str()) {
+            return Err(format!("duplicate game ID {:?}.", game.id));
+        }
+        if game.name.trim().is_empty() || game.exe_path.trim().is_empty() {
+            return Err(format!(
+                "game {:?} must have a name and executable path.",
+                game.id
+            ));
+        }
+    }
+    if !data.settings.ui_volume.is_finite() || !(0.0..=1.0).contains(&data.settings.ui_volume) {
+        return Err("UI volume must be between 0 and 1.".to_string());
+    }
     Ok(())
 }
+
+pub fn save_data_atomic(path: &Path, data: &LauncherData) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
+    let tmp_path = path.with_extension("json.tmp");
+    let write_result = (|| -> std::io::Result<()> {
+        let mut temp = fs::File::create(&tmp_path)?;
+        temp.write_all(json.as_bytes())?;
+        temp.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Write temp failed for {}: {e}", tmp_path.display()));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Could not replace {} (the previous file was preserved): {e}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn generate_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    format!("game_{nanos}")
+    let counter = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("game_{}_{nanos}_{counter}", std::process::id())
 }
 
 pub fn unix_now() -> u64 {
@@ -121,43 +195,122 @@ pub fn unix_now() -> u64 {
         .as_secs()
 }
 
-/// Uses Windows Task Scheduler (/rl highest) so an Administrator app
-/// starts silently into the system tray at login with no UAC popup.
+/// Uses Task Scheduler so an Administrator app starts silently at login.
 #[cfg(target_os = "windows")]
 pub fn set_auto_start(enabled: bool) -> Result<(), String> {
+    use std::process::Output;
+
+    fn check_output(action: &str, output: Output) -> Result<(), String> {
+        if output.status.success() {
+            return Ok(());
+        }
+        let details = output_details(&output);
+        if details.is_empty() {
+            Err(format!("Could not {action} the T-BAR startup task."))
+        } else {
+            Err(format!(
+                "Could not {action} the T-BAR startup task: {details}"
+            ))
+        }
+    }
+
     let task_name = "T-BAR";
     if enabled {
         let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
-        let tr = format!("\"{}\" --minimized", exe_path.display());
-        let status = Command::new("schtasks")
+        let task_run = format!("\"{}\" --minimized", exe_path.display());
+        let output = hidden_command("schtasks")
             .args([
-                "/Create",
-                "/TN",
-                task_name,
-                "/TR",
-                &tr,
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "HIGHEST",
+                "/Create", "/TN", task_name, "/TR", &task_run, "/SC", "ONLOGON", "/RL", "HIGHEST",
                 "/F",
             ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
+            .output()
             .map_err(|e| format!("Task Scheduler error: {e}"))?;
-        if !status.success() {
-            return Err("Could not create Auto-Start task (make sure T-BAR is running as Admin).".to_string());
-        }
+        check_output("create", output)
     } else {
-        let _ = Command::new("schtasks")
+        let output = hidden_command("schtasks")
             .args(["/Delete", "/TN", task_name, "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+            .output()
+            .map_err(|e| format!("Task Scheduler error: {e}"))?;
+        check_output("delete", output)
     }
-    Ok(())
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn set_auto_start(_enabled: bool) -> Result<(), String> {
-    Ok(())
+    Err("Auto-start is only supported on Windows.".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn partial_json_uses_defaults_without_losing_other_fields() {
+        let data: LauncherData = serde_json::from_str(
+            r#"{"games":[{"id":"g1","name":"Game","exe_path":"C:\\game.exe"}],"settings":{"ui_muted":true}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(data.games[0].name, "Game");
+        assert_eq!(data.games[0].playtime_seconds, 0);
+        assert!(data.settings.ui_muted);
+        assert_eq!(data.settings.ui_volume, 0.6);
+        assert!(data.settings.rtss_path.is_empty());
+    }
+
+    #[test]
+    fn invalid_json_is_an_error_instead_of_an_empty_library() {
+        let path = std::env::temp_dir().join(format!("tbar-invalid-{}.json", generate_id()));
+        fs::write(&path, "{not json").unwrap();
+        let result = load_data(&path);
+        let _ = fs::remove_file(path);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn missing_json_is_an_empty_library() {
+        let path = std::env::temp_dir().join(format!("tbar-missing-{}.json", generate_id()));
+        assert!(load_data(&path).unwrap().games.is_empty());
+    }
+
+    #[test]
+    fn inconsistent_valid_json_is_rejected() {
+        let path = std::env::temp_dir().join(format!("tbar-inconsistent-{}.json", generate_id()));
+        fs::write(
+            &path,
+            r#"{"games":[{"id":"same","name":"One","exe_path":"one.exe"},{"id":"same","name":"Two","exe_path":"two.exe"}]}"#,
+        )
+        .unwrap();
+        assert!(load_data(&path).is_err());
+
+        fs::write(&path, r#"{"settings":{"ui_volume":2}}"#).unwrap();
+        assert!(load_data(&path).is_err());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn atomic_save_replaces_an_existing_file_and_removes_the_temp_file() {
+        let path = std::env::temp_dir().join(format!("tbar-save-{}.json", generate_id()));
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&path, "old contents").unwrap();
+        let mut data = LauncherData::default();
+        data.games.push(GameEntry {
+            id: "g1".to_string(),
+            name: "Game".to_string(),
+            exe_path: "game.exe".to_string(),
+            ..GameEntry::default()
+        });
+
+        save_data_atomic(&path, &data).unwrap();
+        assert_eq!(load_data(&path).unwrap().games[0].id, "g1");
+        assert!(!tmp_path.exists());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn generated_ids_are_unique() {
+        let ids: HashSet<String> = (0..1000).map(|_| generate_id()).collect();
+        assert_eq!(ids.len(), 1000);
+    }
 }

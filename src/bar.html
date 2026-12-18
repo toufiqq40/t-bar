@@ -8,6 +8,7 @@
 </head>
 <body>
   <div class="bar-shell" id="barShell">
+    <div class="bar-surface" aria-hidden="true"></div>
     <!-- Normal Bar View -->
     <div class="normal-view" id="normalView">
       <div class="status-strip">
@@ -29,8 +30,8 @@
             <span id="osdLabel">OSD: ON</span>
           </button>
 
-          <button class="pill nav-item hidden" id="pillExitMsi" data-action="exit-msi">
-            Exit MSI
+          <button class="pill nav-item hidden" id="pillExitTools" data-action="exit-tools">
+            Exit Tools
           </button>
 
           <button class="pill danger nav-item hidden" id="pillKill" data-action="kill">
@@ -55,6 +56,6 @@
     </div>
   </div>
 
-  <script src="bar.js"></script>
+  <script type="module" src="bar.js"></script>
 </body>
 </html>

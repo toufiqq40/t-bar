@@ -2,9 +2,9 @@ use crate::state::AppState;
 use std::ffi::c_void;
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::AppHandle;
+use tauri::{Emitter, Manager};
 
-#[cfg(target_os = "windows")]
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 #[repr(C)]
@@ -38,7 +38,6 @@ const XINPUT_GUIDE: u16 = 0x0400;
 const STICK_DEADZONE: i16 = 16000;
 const SHORT_TAP_MAX_MS: u64 = 600;
 
-#[cfg(target_os = "windows")]
 fn load_xinput_get_state_ex() -> Option<XInputGetStateExFn> {
     let dlls = ["xinput1_4.dll", "xinput1_3.dll"];
     for dll in dlls {
@@ -58,7 +57,6 @@ fn load_xinput_get_state_ex() -> Option<XInputGetStateExFn> {
 }
 
 pub fn spawn_gamepad_listener(app: AppHandle) {
-    #[cfg(target_os = "windows")]
     thread::spawn(move || {
         let Some(get_state_ex) = load_xinput_get_state_ex() else {
             return;
@@ -76,8 +74,11 @@ pub fn spawn_gamepad_listener(app: AppHandle) {
         loop {
             let bar_open = {
                 let state = app.state::<AppState>();
-                let open = *state.bar_visible.lock().unwrap();
-                open
+                state
+                    .bar_visible
+                    .lock()
+                    .map(|visible| *visible)
+                    .unwrap_or(false)
             };
 
             let main_focused = if !bar_open {
@@ -170,10 +171,22 @@ pub fn spawn_gamepad_listener(app: AppHandle) {
                     }
                 }
                 if any_a && !prev_a {
-                    let _ = app.emit_to(target, if bar_open { "bar-select" } else { "main-select" }, ());
+                    let _ = app.emit_to(
+                        target,
+                        if bar_open {
+                            "bar-select"
+                        } else {
+                            "main-select"
+                        },
+                        (),
+                    );
                 }
                 if any_b && !prev_b {
-                    let _ = app.emit_to(target, if bar_open { "bar-close" } else { "main-close" }, ());
+                    let _ = app.emit_to(
+                        target,
+                        if bar_open { "bar-close" } else { "main-close" },
+                        (),
+                    );
                 }
 
                 prev_left = any_left;
