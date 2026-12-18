@@ -219,7 +219,9 @@ function renderGames() {
     delBtn.className = "btn danger small";
     delBtn.textContent = "Remove";
     delBtn.addEventListener("click", async () => {
-      if (!confirm(`Remove "${game.name}" from T-BAR?`)) return;
+      // The dialog plugin replaces window.confirm with an async function, so a
+      // missing await here deletes the game even when Cancel is chosen.
+      if (!(await confirm(`Remove "${game.name}" from T-BAR?`))) return;
       delBtn.disabled = true;
       try {
         appData = await invoke("remove_game", { gameId: game.id });
