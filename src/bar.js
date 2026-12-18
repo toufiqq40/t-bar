@@ -1,3 +1,4 @@
+import { islandCloseWait, islandScale } from "./bar_animation.js";
 import { barNavigationTarget, barZoneItems } from "./bar_navigation.js";
 import { formatHours, formatTimerHMS } from "./utils.js";
 
@@ -118,6 +119,16 @@ function getSortedRecentGames() {
     return (b.playtime_seconds || 0) - (a.playtime_seconds || 0);
   });
   return list;
+}
+
+function syncIslandMetrics() {
+  const scale = islandScale(shell.offsetWidth, shell.offsetHeight);
+  shell.style.setProperty("--island-scale-x", scale.x.toFixed(4));
+  shell.style.setProperty("--island-scale-y", scale.y.toFixed(4));
+}
+
+function prefersReducedMotion() {
+  return window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
 }
 
 function syncBarSize() {
@@ -521,12 +532,13 @@ async function closeBar() {
   isClosing = true;
   playCue("close");
   stopStatusClock();
+  syncIslandMetrics();
   shell.classList.remove("open", "danger-mode");
   shell.classList.add("closing");
   setTimeout(async () => {
     try {
       await invoke("hide_bar");
-      shell.classList.remove("closing");
+      shell.classList.remove("open", "closing");
     } catch (err) {
       shell.classList.remove("closing");
       shell.classList.add("open");
@@ -535,7 +547,7 @@ async function closeBar() {
     } finally {
       isClosing = false;
     }
-  }, 165);
+  }, islandCloseWait(prefersReducedMotion()));
 }
 
 // Button click handlers
@@ -574,7 +586,8 @@ listen("bar-opened", async () => {
   confirmReturnFocus = null;
   confirmView.classList.add("hidden");
   normalView.classList.remove("hidden");
-  shell.classList.remove("closing", "danger-mode");
+  shell.classList.remove("open", "closing", "danger-mode");
+  syncIslandMetrics();
   await refreshAll();
   focusZone = "games";
   focusIndex = 0;
@@ -583,7 +596,8 @@ listen("bar-opened", async () => {
   rebuildNav();
   startStatusClock();
   requestAnimationFrame(() => {
-    shell.classList.add("open");
+    syncIslandMetrics();
+    requestAnimationFrame(() => shell.classList.add("open"));
   });
   playCue("open");
 });
@@ -611,5 +625,7 @@ listen("overlay-status-changed", (e) => {
 });
 listen("app-error", (e) => console.error(e.payload));
 
+window.addEventListener("resize", syncIslandMetrics);
+syncIslandMetrics();
 refreshAll();
 
