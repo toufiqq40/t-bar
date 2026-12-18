@@ -126,7 +126,6 @@ pub fn spawn_gamepad_listener(app: AppHandle) {
         let mut prev_a = false;
         let mut prev_b = false;
         let mut prev_dirs = [false; 4];
-        let mut suppressed_dirs = [false; 4];
         let mut next_repeat = [Instant::now(); 4];
         let mut was_bar_open = false;
         let mut main_focused = false;
@@ -164,16 +163,8 @@ pub fn spawn_gamepad_listener(app: AppHandle) {
             if bar_open && !was_bar_open {
                 prev_a = true;
                 prev_b = true;
-                prev_dirs = dirs;
-                // A direction held from before the bar opened stays ignored
-                // until it is released; otherwise a stale repeat deadline makes
-                // the selection jump on the very next tick.
-                suppressed_dirs = dirs;
-                next_repeat = [Instant::now(); 4];
+                prev_dirs = [true; 4];
                 main_focused = false;
-            }
-            if !bar_open {
-                suppressed_dirs = [false; 4];
             }
             was_bar_open = bar_open;
 
@@ -196,13 +187,6 @@ pub fn spawn_gamepad_listener(app: AppHandle) {
 
                 // Each direction repeats independently instead of one shared timer.
                 for dir in [DIR_LEFT, DIR_RIGHT, DIR_UP, DIR_DOWN] {
-                    if suppressed_dirs[dir] {
-                        if !dirs[dir] {
-                            suppressed_dirs[dir] = false;
-                            next_repeat[dir] = now;
-                        }
-                        continue;
-                    }
                     if !dirs[dir] {
                         continue;
                     }
