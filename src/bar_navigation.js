@@ -8,9 +8,9 @@ export function barZoneItems(zone, games, actions) {
 }
 
 /**
- * Spatial navigation for the two normal-bar columns.
- * Games are horizontal; quick actions are vertical. Confirmation dialogs are
- * handled separately by bar.js and intentionally keep their Up/Down-only behavior.
+ * Axis-specific navigation for the two normal-bar columns.
+ * Horizontal input always targets games; vertical input always targets actions.
+ * Actions wrap at both ends. Confirmation dialogs are handled separately.
  */
 export function barNavigationTarget({
   zone,
@@ -20,7 +20,6 @@ export function barNavigationTarget({
   gameCount,
   actionCount,
   preferredGameIndex = 0,
-  preferredActionIndex = 0,
 }) {
   const step = Math.sign(delta) || 0;
   const currentZone =
@@ -35,37 +34,35 @@ export function barNavigationTarget({
   const currentIndex = clampIndex(index, count);
   const current = { zone: currentZone, index: currentIndex };
 
-  if (step === 0 || count === 0) return current;
+  if (step === 0) return current;
 
-  if (currentZone === "actions") {
-    if (direction === "vertical") {
-      return {
-        zone: "actions",
-        index: clampIndex(currentIndex + step, actionCount),
-      };
-    }
-    if (direction === "horizontal" && step < 0 && gameCount > 0) {
+  if (direction === "horizontal") {
+    if (gameCount === 0) return current;
+    if (currentZone !== "games") {
       return {
         zone: "games",
         index: clampIndex(preferredGameIndex, gameCount),
       };
     }
-    return current;
-  }
-
-  if (direction !== "horizontal") return current;
-
-  if (step < 0) {
-    return { zone: "games", index: clampIndex(currentIndex - 1, gameCount) };
-  }
-  if (currentIndex < gameCount - 1) {
-    return { zone: "games", index: currentIndex + 1 };
-  }
-  if (actionCount > 0) {
     return {
-      zone: "actions",
-      index: clampIndex(preferredActionIndex, actionCount),
+      zone: "games",
+      index: clampIndex(currentIndex + step, gameCount),
     };
   }
+
+  if (direction === "vertical") {
+    if (actionCount === 0) return current;
+    if (currentZone !== "actions") {
+      return {
+        zone: "actions",
+        index: step < 0 ? actionCount - 1 : 0,
+      };
+    }
+    return {
+      zone: "actions",
+      index: (currentIndex + step + actionCount) % actionCount,
+    };
+  }
+
   return current;
 }

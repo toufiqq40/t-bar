@@ -310,6 +310,22 @@ html, body {
     color 150ms ease;
 }
 
+.pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  transition: background 180ms ease, box-shadow 180ms ease;
+}
+
+.pill-dot.on {
+  background: #22f58f;
+  box-shadow: 0 0 8px rgba(34, 245, 143, 0.85);
+}
+
+.pill-dot.off {
+  background: #64748b;
+}
+
 .pill.danger {
   border-color: rgba(255, 46, 147, 0.45);
   background: rgba(255, 46, 147, 0.14);

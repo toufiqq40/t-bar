@@ -19,6 +19,7 @@ let appData = {
 
 let activeSession = { running: false, game_id: null, game_name: null, elapsed_seconds: 0 };
 let overlayStatus = { rtss_running: false, owned_running: false };
+let osdOn = true;
 let refreshGeneration = 0;
 let statusGeneration = 0;
 let statusPollInFlight = false;
@@ -166,6 +167,8 @@ function updateActionPills() {
   const showExitTools = !!overlayStatus.owned_running;
   const showKill = !!activeSession.running;
 
+  document.getElementById("osdDot").className = `pill-dot ${osdOn ? "on" : "off"}`;
+  document.getElementById("osdLabel").textContent = osdOn ? "OSD: ON" : "OSD: OFF";
   pillOsd.classList.toggle("hidden", !showOsd);
   pillExitTools.classList.toggle("hidden", !showExitTools);
   pillKill.classList.toggle("hidden", !showKill);
@@ -336,7 +339,6 @@ function navigateBar(direction, delta) {
     gameCount: games.length,
     actionCount: actions.length,
     preferredGameIndex: zoneFocusIndices.games,
-    preferredActionIndex: zoneFocusIndices.actions,
   });
   if (target.zone === focusZone && target.index === focusIndex) return;
   focusZone = target.zone;
@@ -401,7 +403,8 @@ async function activateItem(el) {
   } else if (action === "osd") {
     playCue("select");
     try {
-      await invoke("toggle_rtss_osd");
+      osdOn = await invoke("toggle_rtss_osd");
+      updateActionPills();
     } catch (err) {
       reportError(err);
     }
@@ -449,18 +452,20 @@ async function activateItem(el) {
 async function refreshAll() {
   const generation = ++refreshGeneration;
   try {
-    const [data, session, overlay] = await Promise.all([
+    const [data, session, overlay, osdState] = await Promise.all([
       invoke("get_data"),
       invoke("get_active_session"),
       invoke("get_overlay_status").catch((err) => {
         reportError(err);
         return overlayStatus;
       }),
+      invoke("get_osd_state"),
     ]);
     if (generation !== refreshGeneration) return;
     appData = data;
     activeSession = session;
     overlayStatus = overlay;
+    osdOn = osdState;
     iconBust = Date.now();
   } catch (err) {
     reportError(err);

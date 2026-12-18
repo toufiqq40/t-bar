@@ -326,8 +326,19 @@ fn force_kill_game(app: AppHandle) -> Result<ActiveSessionInfo, String> {
 }
 
 #[tauri::command(async)]
-fn toggle_rtss_osd() -> Result<(), String> {
-    windows_ops::send_ctrl_q()
+fn toggle_rtss_osd(app: AppHandle) -> Result<bool, String> {
+    windows_ops::send_ctrl_q()?;
+    let state = app.state::<AppState>();
+    let mut on = state.osd_on.lock().map_err(|e| e.to_string())?;
+    *on = !*on;
+    Ok(*on)
+}
+
+#[tauri::command(async)]
+fn get_osd_state(app: AppHandle) -> Result<bool, String> {
+    let state = app.state::<AppState>();
+    let on = state.osd_on.lock().map_err(|e| e.to_string())?;
+    Ok(*on)
 }
 
 #[tauri::command]
@@ -640,6 +651,7 @@ pub fn run() {
             switch_game,
             force_kill_game,
             toggle_rtss_osd,
+            get_osd_state,
             bar_resize,
             hide_bar,
             hide_main_window,

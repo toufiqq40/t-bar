@@ -73,6 +73,7 @@ pub struct AppState {
     pub bar_operation: Mutex<()>,
     pub bar_visible: Mutex<bool>,
     pub prev_hwnd: Mutex<isize>,
+    pub osd_on: Mutex<bool>,
     pub settings_update: Mutex<()>,
 }
 
@@ -91,6 +92,7 @@ impl AppState {
             bar_operation: Mutex::new(()),
             bar_visible: Mutex::new(false),
             prev_hwnd: Mutex::new(0),
+            osd_on: Mutex::new(true),
             settings_update: Mutex::new(()),
         })
     }
