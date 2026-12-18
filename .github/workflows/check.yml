@@ -48,10 +48,13 @@ jobs:
         if: failure()
         shell: bash
         run: |
+          set +e
           if [ -f rust-output.log ]; then
-            grep -nE '^(error|warning: unused|test .* FAILED|failures:)' rust-output.log \
-              | head -n 60 \
-              | while IFS= read -r line; do
-                  echo "::error title=Rust build output::${line//'%'/'%25'}"
-                done
+            node --input-type=module -e '
+              import fs from "node:fs";
+              const output = fs.readFileSync("rust-output.log", "utf8").slice(-13000);
+              const escaped = output.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+              console.log("::error title=Rust build output::" + escaped);
+            '
           fi
+          exit 0
