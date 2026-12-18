@@ -17,12 +17,12 @@ html, body {
 
 @keyframes livePulse {
   0%, 100% {
-    opacity: 0.72;
-    transform: scale(0.96);
+    opacity: 0.84;
+    transform: scale(0.98);
   }
   50% {
     opacity: 1;
-    transform: scale(1.04);
+    transform: scale(1.02);
   }
 }
 
@@ -267,7 +267,7 @@ html, body {
   border-radius: 999px;
   background: linear-gradient(90deg, #00e5ff, #a855f7);
   color: #050b14;
-  box-shadow: 0 0 8px rgba(0, 229, 255, 0.48);
+  box-shadow: 0 0 6px rgba(0, 229, 255, 0.32);
   animation: livePulse 2.2s ease-in-out infinite;
 }
 

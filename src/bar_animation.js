@@ -1,6 +1,6 @@
 export const ISLAND_CIRCLE_DIAMETER = 12;
-export const ISLAND_OPEN_DURATION_MS = 420;
-export const ISLAND_CLOSE_DURATION_MS = 320;
+export const ISLAND_OPEN_DURATION_MS = 280;
+export const ISLAND_CLOSE_DURATION_MS = 220;
 export const ISLAND_OPEN_RADIUS_PX = 26;
 
 function clamp(value, minimum, maximum) {
@@ -39,7 +39,9 @@ export function sampleIsland(from, to, elapsedMs, durationMs) {
   if (t === 0) return { progress: from, done: false };
   if (t === 1) return { progress: to, done: true };
 
-  const eased = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  // Respond immediately, then settle gently. Using the same ease-out toward
+  // either endpoint keeps opening and closing light instead of wind-up heavy.
+  const eased = 1 - Math.pow(1 - t, 3);
   return { progress: from + (to - from) * eased, done: false };
 }
 
@@ -51,6 +53,6 @@ export function islandBorderRadius(progress) {
 }
 
 export function islandContentOpacity(progress) {
-  const p = clamp((progress - 0.68) / 0.32, 0, 1);
+  const p = clamp((progress - 0.74) / 0.26, 0, 1);
   return p * p * (3 - 2 * p);
 }
