@@ -15,8 +15,8 @@ pub struct ProcessIdentity {
 use std::ffi::c_void;
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, HANDLE, HWND, INVALID_HANDLE_VALUE,
-    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, HWND,
+    INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -69,16 +69,13 @@ pub(crate) fn output_details(output: &Output) -> String {
 
 #[cfg(target_os = "windows")]
 fn creation_time(handle: HANDLE) -> Result<u64, String> {
-    let mut created = unsafe { std::mem::zeroed() };
-    let ok = unsafe {
-        GetProcessTimes(
-            handle,
-            &mut created,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
+    // GetProcessTimes has four output parameters, not one required output
+    // followed by optional null pointers. Provide valid storage for all of them.
+    let mut created: FILETIME = unsafe { std::mem::zeroed() };
+    let mut exited: FILETIME = unsafe { std::mem::zeroed() };
+    let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+    let mut user: FILETIME = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
     if ok == 0 {
         return Err(format!(
             "Could not read the process start time (Windows error {}).",
@@ -719,6 +716,14 @@ pub fn send_ctrl_q() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::parse_args;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn reads_current_process_creation_time() {
+        let handle = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+        let created = super::creation_time(handle).expect("GetProcessTimes should succeed");
+        assert_ne!(created, 0);
+    }
 
     #[test]
     fn parses_plain_and_quoted_arguments() {
