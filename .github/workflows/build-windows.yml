@@ -1,0 +1,54 @@
+name: Build Windows app
+
+# Manual one-click build: Actions -> "Build Windows app" -> "Run workflow".
+# The finished app is attached to the "T-BAR test build" release and also kept
+# as a downloadable workflow artifact for 90 days.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - run: npm ci
+
+      - name: Build T-BAR
+        run: npm run build
+
+      - name: Collect the built files
+        shell: bash
+        run: |
+          mkdir -p dist-out
+          cp src-tauri/target/release/ps5-launcher.exe dist-out/T-BAR-portable.exe
+          cp src-tauri/target/release/bundle/nsis/*-setup.exe dist-out/ 2>/dev/null || true
+          cp src-tauri/target/release/bundle/msi/*.msi dist-out/ 2>/dev/null || true
+          ls -la dist-out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: T-BAR-windows
+          path: dist-out/*
+          if-no-files-found: error
+
+      - name: Attach the build to the "T-BAR test build" release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view test-build >/dev/null 2>&1 || gh release create test-build \
+            --prerelease \
+            --title "T-BAR test build" \
+            --notes "Automatically built Windows app. Download T-BAR-portable.exe, or the setup installer if you prefer. Quit the T-BAR that is already running (tray icon -> Quit) before starting the new one. Your game library and settings are kept."
+          gh release upload test-build dist-out/* --clobber
