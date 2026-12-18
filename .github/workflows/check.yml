@@ -41,21 +41,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Cargo test
-        shell: bash
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml 2>&1 | tee rust-output.log
-      - name: Annotate compiler and test failures
-        if: failure()
-        shell: bash
-        run: |
-          set +e
-          if [ -f rust-output.log ]; then
-            node --input-type=module -e '
-              import fs from "node:fs";
-              const ansi = /\u001b\[[0-9;]*m/g;
-              const output = fs.readFileSync("rust-output.log", "utf8").replace(ansi, "").slice(-3400);
-              const escaped = output.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
-              console.log("::error title=Rust build output::" + escaped);
-            '
-          fi
-          exit 0
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml

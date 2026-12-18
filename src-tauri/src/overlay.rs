@@ -97,35 +97,27 @@ impl OverlayManager {
             return windows_ops::find_process_by_name(kind.default_name());
         }
         let path = Path::new(configured);
-        if !path.is_file() {
-            // The saved path went stale (tool reinstalled or moved). An instance
-            // running under its known process name is still usable, so fall back
-            // to that instead of reporting the tool as missing.
-            return windows_ops::find_process_by_name(kind.default_name());
-        }
-        match windows_ops::find_process_by_path(path)? {
-            Some(identity) => Ok(Some(identity)),
-            // Same fallback for a valid path whose process was started from
-            // somewhere else (e.g. the vendor's own startup entry).
-            None => windows_ops::find_process_by_name(kind.default_name()),
+        if path.is_file() {
+            windows_ops::find_process_by_path(path)
+        } else {
+            Ok(None)
         }
     }
 
-    /// Returns true when this call started the tool.
     fn ensure_tool(
         &self,
         state: &mut OverlayState,
         kind: ToolKind,
         settings: &Settings,
-    ) -> Result<bool, String> {
+    ) -> Result<(), String> {
         let configured = kind.configured_path(settings);
         if configured.is_empty() {
-            return Ok(false);
+            return Ok(());
         }
         let path = Path::new(configured);
         if !path.is_file() {
             return Err(format!(
-                "{} was not found at {}. Choose its .exe again in Settings.",
+                "{} was not found at {}",
                 kind.display_name(),
                 path.display()
             ));
@@ -133,7 +125,7 @@ impl OverlayManager {
 
         if self.find_running(kind, settings)?.is_some() {
             // Existing processes are not owned; retain any owned records for cleanup.
-            return Ok(false);
+            return Ok(());
         }
 
         let (identity, canonical) = windows_ops::spawn_tool(path, kind.args())?;
@@ -142,25 +134,21 @@ impl OverlayManager {
             identity,
             path: canonical,
         });
-        Ok(true)
+        Ok(())
     }
 
     /// Starts missing configured tools. Existing tools are never marked as owned.
-    /// The flag reports whether anything was started, because a fresh RTSS
-    /// shows its OSD again and T-BAR's remembered toggle becomes stale.
-    pub fn ensure_running(&self, settings: &Settings) -> Result<bool, String> {
+    pub fn ensure_running(&self, settings: &Settings) -> Result<(), String> {
         self.cancel_cleanup();
         let mut state = self.state.lock().map_err(|e| e.to_string())?;
         let mut errors = Vec::new();
-        let mut started = false;
         for kind in ToolKind::ALL {
-            match self.ensure_tool(&mut state, kind, settings) {
-                Ok(did_start) => started |= did_start,
-                Err(e) => errors.push(e),
+            if let Err(e) = self.ensure_tool(&mut state, kind, settings) {
+                errors.push(e);
             }
         }
         if errors.is_empty() {
-            Ok(started)
+            Ok(())
         } else {
             Err(errors.join("; "))
         }
