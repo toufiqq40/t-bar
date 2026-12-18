@@ -351,7 +351,8 @@ fn toggle_rtss_osd(app: AppHandle) -> Result<bool, String> {
 
 #[tauri::command(async)]
 fn get_osd_state(app: AppHandle) -> Result<bool, String> {
-    let on = app.state::<AppState>().osd_on.lock().map_err(|e| e.to_string())?;
+    let state = app.state::<AppState>();
+    let on = state.osd_on.lock().map_err(|e| e.to_string())?;
     Ok(*on)
 }
 
@@ -714,7 +715,7 @@ pub fn run() {
 
     // Config windows can load and invoke commands before setup() runs.
     // Every state they access must therefore be registered on the Builder.
-    let app = match tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(app_state)
         .manage(OverlayManager::new())
         .manage(ProcessManager::new())
