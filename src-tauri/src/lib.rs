@@ -431,7 +431,7 @@ fn position_compact_bar(
             let moved = bar.set_position(PhysicalPosition::new(x, y));
             if let Ok(mut geometry) = state.bar_geometry.lock() {
                 *geometry = (resized.is_ok() && moved.is_ok()).then_some(target);
-            }
+            };
         }
     }
 }
