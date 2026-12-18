@@ -6,6 +6,7 @@ const { invoke, convertFileSrc } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const shell = document.getElementById("barShell");
+const islandSurface = document.querySelector(".bar-surface");
 const normalView = document.getElementById("normalView");
 const confirmView = document.getElementById("confirmView");
 
@@ -122,7 +123,7 @@ function getSortedRecentGames() {
 }
 
 function syncIslandMetrics() {
-  const scale = islandScale(shell.offsetWidth, shell.offsetHeight);
+  const scale = islandScale(islandSurface.offsetWidth, islandSurface.offsetHeight);
   shell.style.setProperty("--island-scale-x", scale.x.toFixed(4));
   shell.style.setProperty("--island-scale-y", scale.y.toFixed(4));
 }
@@ -320,7 +321,8 @@ function applyFocusVisual() {
   const current = navItems[focusIndex];
   if (current) {
     current.classList.add("focused");
-    current.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+    // Do not compete with the island transform with a second scroll animation.
+    current.scrollIntoView({ behavior: "auto", inline: "center", block: "nearest" });
   }
 }
 

@@ -1,4 +1,4 @@
-export const ISLAND_CLOSE_WAIT_MS = 380;
+export const ISLAND_CLOSE_WAIT_MS = 320;
 
 function clamp(value, minimum, maximum) {
   return Math.max(minimum, Math.min(value, maximum));
