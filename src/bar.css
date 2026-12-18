@@ -27,8 +27,8 @@ html, body {
 }
 
 .bar-shell {
-  --island-scale-x: 0.0231;
-  --island-scale-y: 0.0612;
+  --island-scale-x: 0.0077;
+  --island-scale-y: 0.0204;
 
   position: absolute;
   inset: 10px 12px 14px;
@@ -349,12 +349,6 @@ html, body {
   background: #64748b;
 }
 
-.pill.danger {
-  border-color: rgba(255, 46, 147, 0.45);
-  background: rgba(255, 46, 147, 0.14);
-  color: #ffc2de;
-}
-
 .pill.focused {
   transform: translateX(-2px);
   border: 2px solid transparent;
@@ -425,12 +419,6 @@ html, body {
     background 160ms ease,
     box-shadow 190ms ease,
     color 150ms ease;
-}
-
-.confirm-btn.danger {
-  border-color: rgba(255, 46, 147, 0.5);
-  background: rgba(225, 29, 72, 0.22);
-  color: #ffd0e2;
 }
 
 .confirm-btn.danger.focused {

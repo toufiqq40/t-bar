@@ -1,13 +1,13 @@
-export const ISLAND_CIRCLE_DIAMETER = 12;
-export const ISLAND_OPEN_DURATION_MS = 280;
-export const ISLAND_CLOSE_DURATION_MS = 220;
+export const ISLAND_CIRCLE_DIAMETER = 4;
+export const ISLAND_OPEN_DURATION_MS = 320;
+export const ISLAND_CLOSE_DURATION_MS = 260;
 export const ISLAND_OPEN_RADIUS_PX = 26;
 
 function clamp(value, minimum, maximum) {
   return Math.max(minimum, Math.min(value, maximum));
 }
 
-// Equal rendered width and height keep the collapsed surface circular even
+// Equal rendered width and height keep the collapsed dot circular even
 // though the full bar is much wider than it is tall.
 export function islandScale(width, height) {
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
@@ -39,9 +39,9 @@ export function sampleIsland(from, to, elapsedMs, durationMs) {
   if (t === 0) return { progress: from, done: false };
   if (t === 1) return { progress: to, done: true };
 
-  // Respond immediately, then settle gently. Using the same ease-out toward
-  // either endpoint keeps opening and closing light instead of wind-up heavy.
-  const eased = 1 - Math.pow(1 - t, 3);
+  // A sine ease-out responds without a slow wind-up, but avoids the abrupt
+  // initial jump of a cubic curve. The same gentle curve works in reverse.
+  const eased = Math.sin((t * Math.PI) / 2);
   return { progress: from + (to - from) * eased, done: false };
 }
 

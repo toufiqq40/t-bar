@@ -338,12 +338,12 @@ function showConfirmCard(stateObj) {
 
   normalView.classList.add("hidden");
   confirmView.classList.remove("hidden");
-  shell.classList.add("danger-mode");
+  // Force Kill warning colors are selection-driven; switch keeps its existing style.
+  shell.classList.toggle("danger-mode", stateObj.mode !== "kill");
   syncBarSize();
+  // Default focus safely on Cancel (index 1) before the first focus render.
+  focusIndex = 1;
   rebuildNav();
-  // Default focus safely on Cancel (index 1)
-  focusIndex = Math.min(1, navItems.length - 1);
-  applyFocusVisual();
 }
 
 function closeConfirmCard() {
@@ -404,6 +404,9 @@ function applyFocusVisual() {
     current.classList.add("focused");
     // Do not compete with the island transform with a second scroll animation.
     current.scrollIntoView({ behavior: "auto", inline: "center", block: "nearest" });
+  }
+  if (confirmState?.mode === "kill") {
+    shell.classList.toggle("danger-mode", current?.dataset.action === "confirm-yes");
   }
 }
 
