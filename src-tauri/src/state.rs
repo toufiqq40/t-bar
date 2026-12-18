@@ -5,8 +5,15 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Recovers a poisoned mutex instead of panicking. Used on shutdown and
+/// watchdog paths where an earlier panic must not strand a paused game or a
+/// half-written session.
+pub(crate) fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -58,6 +65,9 @@ pub struct Settings {
     pub ui_volume: f32,
     pub ui_muted: bool,
     pub auto_start: bool,
+    /// Persisted so the overlay's OSD indicator survives a restart instead of
+    /// silently disagreeing with the state RTSS kept across sessions.
+    pub osd_on: bool,
 }
 
 impl Default for Settings {
@@ -69,6 +79,7 @@ impl Default for Settings {
             ui_volume: 0.6,
             ui_muted: false,
             auto_start: false,
+            osd_on: true,
         }
     }
 }
@@ -119,6 +130,7 @@ impl AppState {
         let data_path = data_dir.join("games.json");
         let icon_cache_path = cache_dir.join("icons_cache");
         let data = load_or_migrate_data(&data_path, &icon_cache_path, legacy_dir)?;
+        let osd_on = data.settings.osd_on;
 
         Ok(Self {
             data: Mutex::new(data),
@@ -127,10 +139,38 @@ impl AppState {
             bar_operation: Mutex::new(()),
             bar_visible: Mutex::new(false),
             prev_hwnd: Mutex::new(0),
-            osd_on: Mutex::new(true),
+            osd_on: Mutex::new(osd_on),
             settings_update: Mutex::new(()),
             bar_geometry: Mutex::new(None),
         })
+    }
+
+    /// Removes cached icons that no library entry references any more, so the
+    /// cache cannot grow without bound as games are edited, moved or removed.
+    pub fn prune_icon_cache(&self) {
+        let Ok(data) = self.data.lock() else {
+            return;
+        };
+        let referenced: std::collections::HashSet<String> = data
+            .games
+            .iter()
+            .filter(|game| !game.logo_path.trim().is_empty())
+            .map(|game| crate::windows_ops::normalized_path_key(Path::new(&game.logo_path)))
+            .collect();
+        drop(data);
+
+        let Ok(entries) = fs::read_dir(&self.icon_cache_path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if !referenced.contains(&crate::windows_ops::normalized_path_key(&path)) {
+                let _ = fs::remove_file(&path);
+            }
+        }
     }
 
     /// Applies an update to a clone and commits it only after the disk write succeeds.
@@ -296,6 +336,18 @@ pub fn set_auto_start(enabled: bool) -> Result<(), String> {
             .args(["/Delete", "/TN", task_name, "/F"])
             .output()
             .map_err(|e| format!("Task Scheduler error: {e}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        // A task that is already gone (removed by the user, a policy, or an
+        // OS reinstall) must never block saving the rest of the settings.
+        let remaining = hidden_command("schtasks")
+            .args(["/Query", "/TN", task_name])
+            .output()
+            .map_err(|e| format!("Task Scheduler error: {e}"))?;
+        if !remaining.status.success() {
+            return Ok(());
+        }
         check_output("delete", output)
     }
 }
@@ -472,6 +524,37 @@ mod tests {
                 .ui_muted
         );
         assert!(!legacy.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pruning_drops_unreferenced_icons_and_keeps_live_ones() {
+        let root = std::env::temp_dir().join(generate_id());
+        let cache = root.join("user-cache");
+        let icons = cache.join("icons_cache");
+        fs::create_dir_all(&icons).unwrap();
+        let keep = icons.join("keep.png");
+        let drop = icons.join("drop.png");
+        fs::write(&keep, b"keep").unwrap();
+        fs::write(&drop, b"drop").unwrap();
+
+        let state = AppState::from_directories(&root.join("user"), &cache, &root.join("absent"))
+            .unwrap();
+        state
+            .update(|data| {
+                data.games.push(GameEntry {
+                    id: "g1".into(),
+                    name: "Game".into(),
+                    exe_path: "game.exe".into(),
+                    logo_path: keep.to_string_lossy().into_owned(),
+                    ..GameEntry::default()
+                });
+            })
+            .unwrap();
+
+        state.prune_icon_cache();
+        assert!(keep.is_file(), "an icon in use must survive pruning");
+        assert!(!drop.exists(), "an orphaned icon must be removed");
         fs::remove_dir_all(root).unwrap();
     }
 

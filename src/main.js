@@ -219,7 +219,9 @@ function renderGames() {
     delBtn.className = "btn danger small";
     delBtn.textContent = "Remove";
     delBtn.addEventListener("click", async () => {
-      if (!confirm(`Remove "${game.name}" from T-BAR?`)) return;
+      // The dialog plugin replaces window.confirm with an async function, so a
+      // missing await here would delete the game even when Cancel is chosen.
+      if (!(await confirm(`Remove "${game.name}" from T-BAR?`))) return;
       delBtn.disabled = true;
       try {
         appData = await invoke("remove_game", { gameId: game.id });
@@ -352,8 +354,11 @@ document.getElementById("addGameBtn").addEventListener("click", () => openModal(
 document.getElementById("cancelModalBtn").addEventListener("click", closeModal);
 
 document.getElementById("browseExeBtn").addEventListener("click", async () => {
+  // Picking a file is async: the modal can close or reopen while the dialog is
+  // up, and the late result must not be written into the new form.
+  const generation = modalGeneration;
   const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
-  if (p) {
+  if (p && generation === modalGeneration) {
     document.getElementById("gameExe").value = p;
     if (!document.getElementById("gameName").value.trim()) {
       const base = p.split(/[\\/]/).pop().replace(/\.exe$/i, "");
@@ -362,7 +367,7 @@ document.getElementById("browseExeBtn").addEventListener("click", async () => {
     if (!document.getElementById("gameLogo").value.trim()) {
       try {
         const iconPath = await invoke("extract_exe_icon", { exePath: p });
-        document.getElementById("gameLogo").value = iconPath;
+        if (generation === modalGeneration) document.getElementById("gameLogo").value = iconPath;
       } catch (err) {
         console.warn("Could not extract the executable icon; using a placeholder.", err);
       }

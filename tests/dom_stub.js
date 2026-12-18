@@ -218,6 +218,18 @@ export function installBarStub({ games, session, overlay = { rtss_running: true,
               return { rtss_running: true, owned_running: false };
             case "toggle_rtss_osd":
               return false;
+            case "launch_game":
+            case "switch_game": {
+              if (state.launchGate) await state.launchGate;
+              const target = state.games.find((game) => game.id === args?.gameId);
+              state.session = {
+                running: true,
+                game_id: args?.gameId ?? null,
+                game_name: target ? target.name : null,
+                elapsed_seconds: 0,
+              };
+              return { ...state.session };
+            }
             case "force_kill_game":
               state.session = { running: false, game_id: null, game_name: null, elapsed_seconds: 0 };
               return { ...state.session };

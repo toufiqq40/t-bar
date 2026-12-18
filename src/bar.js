@@ -467,6 +467,14 @@ function showConfirmCard(stateObj) {
   rebuildNav();
 }
 
+// Drops the previous card's wording so a hidden card never shows a stale game
+// name, and a later card cannot inherit it.
+function clearConfirmText() {
+  document.getElementById("confirmTitle").textContent = "";
+  document.getElementById("confirmSub").textContent = "";
+  document.getElementById("confirmYesBtn").textContent = "Confirm";
+}
+
 function closeConfirmCard() {
   confirmState = null;
   if (confirmReturnFocus) {
@@ -478,6 +486,7 @@ function closeConfirmCard() {
   confirmView.classList.add("hidden");
   normalView.classList.remove("hidden");
   shell.classList.remove("danger-mode");
+  clearConfirmText();
   syncBarSize();
   rebuildNav();
 }
@@ -630,10 +639,14 @@ async function activateItem(el) {
     }
 
     playCue("select");
+    // Claim the close before awaiting: the backend hides the bar immediately,
+    // and a bar-opened event that arrives during the IPC must win, not be
+    // cancelled by a generation bump applied after it.
+    const generation = ++barOpenGeneration;
     try {
       keepSession(await invoke("launch_game", { gameId: clickedId }));
+      if (generation !== barOpenGeneration) return;
       stopStatusClock();
-      barOpenGeneration += 1;
       isClosing = false;
       resetIsland();
       shell.classList.remove("open", "closing", "danger-mode");
@@ -678,11 +691,15 @@ async function activateItem(el) {
         reportError(err);
       }
       await refreshAll();
+      // A killed game can no longer be "quit", so the card that reopened from
+      // a stale title would describe the wrong game.
+      clearConfirmText();
     } else if (stateObj.mode === "switch") {
+      const generation = ++barOpenGeneration;
       try {
         keepSession(await invoke("switch_game", { gameId: stateObj.targetGameId }));
+        if (generation !== barOpenGeneration) return;
         stopStatusClock();
-        barOpenGeneration += 1;
         isClosing = false;
         resetIsland();
         shell.classList.remove("open", "closing", "danger-mode");
@@ -857,6 +874,7 @@ listen("bar-opened", async () => {
   confirmReturnFocus = null;
   confirmView.classList.add("hidden");
   normalView.classList.remove("hidden");
+  clearConfirmText();
   resetIsland();
   shell.classList.remove("open", "closing", "danger-mode");
   syncIslandMetrics();
