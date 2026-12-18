@@ -26,8 +26,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    AttachThreadInput, GetCurrentThreadId, GetProcessTimes, OpenProcess,
+    QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE,
 };
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -36,9 +37,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowLongPtrW, MessageBoxW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, MB_ICONERROR, MB_OK, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    BringWindowToTop, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+    MessageBoxW, SetFocus, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWL_EXSTYLE, HWND_TOPMOST, MB_ICONERROR, MB_OK, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 #[cfg(target_os = "windows")]
@@ -317,6 +319,11 @@ fn process_name(entry: &PROCESSENTRY32W) -> String {
 }
 
 pub fn find_process_by_name(target_name: &str) -> Result<Option<ProcessIdentity>, String> {
+    if is_protected_process_name(target_name) {
+        return Err(format!(
+            "\"{target_name}\" is a system process and is never used as an overlay tool."
+        ));
+    }
     #[cfg(target_os = "windows")]
     {
         let target = target_name.to_lowercase();
@@ -339,6 +346,34 @@ pub fn find_process_by_name(target_name: &str) -> Result<Option<ProcessIdentity>
     }
 }
 
+/// Process names that T-BAR must never look up by name. Overlay tools are
+/// found and, when T-BAR started them, closed again — a misconfigured tool name
+/// pointing at a shell or system process would otherwise be killed by mistake.
+fn is_protected_process_name(name: &str) -> bool {
+    const PROTECTED: &[&str] = &[
+        "system",
+        "system idle process",
+        "registry",
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "services.exe",
+        "lsass.exe",
+        "svchost.exe",
+        "dwm.exe",
+        "explorer.exe",
+        "taskhostw.exe",
+        "sihost.exe",
+        "ctfmon.exe",
+        "conhost.exe",
+        "ps5-launcher.exe",
+        "t-bar.exe",
+    ];
+    let normalized = name.trim().to_lowercase();
+    PROTECTED.iter().any(|blocked| *blocked == normalized)
+}
+
 /// Normalises an already-resolved absolute path. Windows returns canonical
 /// paths from the process API and canonicalize() is idempotent, so this avoids
 /// a filesystem round-trip on every comparison in the scan loops.
@@ -352,6 +387,19 @@ fn resolved_path_key(path: &Path) -> String {
 fn path_key(path: &Path) -> String {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     resolved_path_key(&resolved)
+}
+
+/// Platform-neutral path identity used for cache bookkeeping. Unlike `path_key`
+/// it performs no filesystem access, so it works for paths that no longer exist.
+pub(crate) fn normalized_path_key(path: &Path) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        resolved_path_key(path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        path.to_string_lossy().into_owned()
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -649,14 +697,13 @@ pub fn resume_process(identity: ProcessIdentity) -> Result<bool, String> {
     }
 }
 
-pub fn show_startup_error(message: &str) {
+/// Shows a modal error box. Release builds have no console, so this is the
+/// only way a fatal error reaches the player.
+pub fn show_error_box(title: &str, message: &str) {
     #[cfg(target_os = "windows")]
     {
         let text: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
-        let title: Vec<u16> = "T-BAR could not start"
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
         unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),
@@ -667,7 +714,11 @@ pub fn show_startup_error(message: &str) {
         }
     }
     #[cfg(not(target_os = "windows"))]
-    eprintln!("T-BAR could not start: {message}");
+    eprintln!("{title}: {message}");
+}
+
+pub fn show_startup_error(message: &str) {
+    show_error_box("T-BAR could not start", message);
 }
 
 #[cfg(target_os = "windows")]
@@ -680,8 +731,45 @@ pub fn restore_foreground_hwnd(hwnd_val: isize) {
     if hwnd_val == 0 {
         return;
     }
+    focus_window(hwnd_val as HWND);
+}
+
+/// Gives `hwnd` the foreground even when another process currently owns it.
+/// Windows ignores `SetForegroundWindow` from a background thread unless the
+/// caller shares input state with the foreground thread, so attach first.
+#[cfg(target_os = "windows")]
+fn focus_window(hwnd: HWND) {
     unsafe {
-        SetForegroundWindow(hwnd_val as HWND);
+        let foreground = GetForegroundWindow();
+        if foreground == hwnd {
+            return;
+        }
+        let target_thread = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+        let current_thread = GetCurrentThreadId();
+        let foreground_thread = if foreground.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, std::ptr::null_mut())
+        };
+
+        let attached_target = target_thread != 0
+            && target_thread != current_thread
+            && AttachThreadInput(current_thread, target_thread, 1) != 0;
+        let attached_foreground = foreground_thread != 0
+            && foreground_thread != current_thread
+            && foreground_thread != target_thread
+            && AttachThreadInput(current_thread, foreground_thread, 1) != 0;
+
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+
+        if attached_foreground {
+            AttachThreadInput(current_thread, foreground_thread, 0);
+        }
+        if attached_target {
+            AttachThreadInput(current_thread, target_thread, 0);
+        }
     }
 }
 
@@ -708,7 +796,7 @@ pub fn show_bar_and_focus(hwnd_val: isize) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
         );
-        SetForegroundWindow(hwnd);
+        focus_window(hwnd);
     }
 }
 
@@ -783,7 +871,17 @@ pub fn send_ctrl_q() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_args;
+    use super::{is_protected_process_name, parse_args};
+
+    #[test]
+    fn system_processes_are_never_treated_as_overlay_tools() {
+        for name in ["explorer.exe", "csrss.exe", "System", "LSASS.EXE", " smss.exe "] {
+            assert!(is_protected_process_name(name), "{name} must be protected");
+        }
+        for name in ["MSIAfterburner.exe", "RTSS.exe", "Notepad.exe"] {
+            assert!(!is_protected_process_name(name), "{name} must stay usable");
+        }
+    }
 
     #[cfg(target_os = "windows")]
     #[test]

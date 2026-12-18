@@ -15,8 +15,12 @@ use tauri::{AppHandle, Emitter, Manager};
 const AUTO_CLOSE_DELAY: Duration = Duration::from_secs(60);
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 const FINALIZE_ATTEMPTS: usize = 3;
-const HANDOFF_POLL: Duration = Duration::from_millis(200);
+// A handoff polls the process list, so back off while waiting for a slow
+// launcher instead of scanning five times a second for two minutes.
+const HANDOFF_POLL_MIN: Duration = Duration::from_millis(100);
+const HANDOFF_POLL_MAX: Duration = Duration::from_secs(1);
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(120);
+const WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveSessionInfo {
@@ -118,6 +122,55 @@ impl ProcessManager {
         }
     }
 
+    /// Best-effort resume for application shutdown. Never fails and never
+    /// blocks: leaving the game paused would freeze it after T-BAR quits.
+    pub fn resume_for_shutdown(&self) {
+        let mut current = crate::state::lock_recover(&self.current);
+        if let Some(game) = current.as_mut() {
+            if let Err(e) = resume_game(game) {
+                eprintln!("Could not resume the paused game during shutdown: {e}");
+            }
+        }
+    }
+
+    /// Reconciles a session whose monitor never reported an exit (for example
+    /// because its watcher thread is gone). Runs on a timer.
+    pub fn reconcile(&self, app: &AppHandle) {
+        // Suspending/attaching is Windows-only; elsewhere a session has no
+        // process identity to wait on.
+        if !cfg!(windows) {
+            return;
+        }
+        let session = {
+            let current = crate::state::lock_recover(&self.current);
+            current.as_ref().map(|game| {
+                (
+                    game.session_id,
+                    game.identity,
+                    game.pending_exe.is_some(),
+                    game.exited,
+                )
+            })
+        };
+        // A pending handoff belongs to the launcher monitor: the launcher
+        // exiting early is normal and must not end the session.
+        let Some((session_id, identity, pending, exited)) = session else {
+            return;
+        };
+        if exited || pending {
+            return;
+        }
+        let gone = match ProcessWaitHandle::open(identity) {
+            Ok(Some(wait)) => matches!(wait.wait(Duration::ZERO), Ok(true)),
+            Ok(None) => true,
+            // Transient query failures are retried on the next tick.
+            Err(_) => false,
+        };
+        if gone {
+            finalize_with_retry(app, session_id);
+        }
+    }
+
     pub fn resume_if_suspended(&self) -> Result<bool, String> {
         let _lifecycle = self.lifecycle.lock().map_err(|e| e.to_string())?;
         let mut current = self.current.lock().map_err(|e| e.to_string())?;
@@ -181,7 +234,29 @@ fn mark_played(app: &AppHandle, game_id: &str) -> Result<(), String> {
 }
 
 fn ensure_overlay_tools(app: &AppHandle, settings: &Settings) {
-    if let Err(e) = app.state::<OverlayManager>().ensure_running(settings) {
+    match app.state::<OverlayManager>().ensure_running(settings) {
+        Ok(true) => reset_osd_after_tool_start(app),
+        Ok(false) => {}
+        Err(e) => emit_error(app, e),
+    }
+}
+
+/// A freshly started MSI Afterburner/RTSS shows its OSD again, so the toggle
+/// T-BAR remembered no longer describes the screen.
+fn reset_osd_after_tool_start(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if let Ok(mut on) = state.osd_on.lock() {
+        *on = true;
+    }
+    if let Err(e) = state.update(|data| data.settings.osd_on = true) {
+        emit_error(app, format!("The OSD state could not be saved: {e}"));
+    }
+}
+
+/// Undoes `ensure_overlay_tools` when the game never started. Only tools this
+/// process started are closed.
+fn close_owned_overlay(app: &AppHandle) {
+    if let Err(e) = app.state::<OverlayManager>().close_owned() {
         emit_error(app, e);
     }
 }
@@ -331,22 +406,34 @@ fn launch_game_locked(
         tracked_exe,
     } = plan;
 
-    let mut child = Command::new(&exe_path)
+    // Overlay tools must already be running when the game window appears,
+    // otherwise the first frames render without an OSD.
+    ensure_overlay_tools(app, &settings);
+
+    let mut child = match Command::new(&exe_path)
         .current_dir(&work_dir)
         .args(args)
         .spawn()
-        .map_err(|e| format!("Failed to launch game: {e}"))?;
+    {
+        Ok(child) => child,
+        Err(e) => {
+            close_owned_overlay(app);
+            return Err(format!("Failed to launch game: {e}"));
+        }
+    };
     let pid = child.id();
     let started_at = Instant::now();
     let identity = match windows_ops::identify_process(pid) {
         Ok(Some(identity)) => identity,
         Ok(None) => {
             let _ = child.wait();
+            close_owned_overlay(app);
             return Err("The game exited during startup.".to_string());
         }
         Err(e) => {
             let _ = child.kill();
             let _ = child.wait();
+            close_owned_overlay(app);
             return Err(format!("Could not identify the launched game: {e}"));
         }
     };
@@ -394,7 +481,6 @@ fn launch_game_locked(
         clock: SessionClock::new(started_at),
     });
 
-    ensure_overlay_tools(app, &settings);
     let _ = app.emit("game-state-changed", info.clone());
 
     let app_clone = app.clone();
@@ -467,8 +553,9 @@ fn handoff_if_ready(
 fn monitor_handoff(app: &AppHandle, session_id: u64, mut child: Child) {
     let mut deadline = HandoffTimer::new(Instant::now());
     let mut last_error = None;
+    let mut poll_delay = HANDOFF_POLL_MIN;
     loop {
-        thread::sleep(HANDOFF_POLL);
+        thread::sleep(poll_delay);
         let pm = app.state::<ProcessManager>();
         let outcome = (|| -> Result<Option<ProcessWaitHandle>, String> {
             let _lifecycle = pm.lifecycle.lock().map_err(|e| e.to_string())?;
@@ -533,6 +620,12 @@ fn monitor_handoff(app: &AppHandle, session_id: u64, mut child: Child) {
                 );
                 return;
             }
+        };
+        poll_delay = if launcher_exited {
+            // The real game should appear right after the launcher exits.
+            HANDOFF_POLL_MIN
+        } else {
+            (poll_delay * 2).min(HANDOFF_POLL_MAX)
         };
         if deadline.expired_at(now, launcher_exited, suspended, HANDOFF_TIMEOUT) {
             // Serialize the timeout with handoffs discovered by pause/kill.
@@ -693,6 +786,16 @@ pub fn detect_and_attach_running_game(app: &AppHandle) -> Result<(), String> {
         ),
     });
     Ok(())
+}
+
+/// Keeps the session bookkeeping honest if a watcher thread disappears:
+/// without it a stuck session would make every later launch report
+/// "A game is already running" until the app restarts.
+pub fn spawn_watchdog(app: AppHandle) {
+    thread::spawn(move || loop {
+        thread::sleep(WATCHDOG_INTERVAL);
+        app.state::<ProcessManager>().reconcile(&app);
+    });
 }
 
 #[cfg(all(test, target_os = "windows"))]

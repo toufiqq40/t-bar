@@ -9,7 +9,7 @@ import * as utils from "../src/utils.js";
 // of its state-management logic. No production exports are needed for testing.
 const launcherSource = fs.readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
 
-async function boot(source = launcherSource) {
+async function boot(source = launcherSource, options = {}) {
   // Git may check out CRLF on Windows. Remove the import for the classic-script
   // VM regardless of checkout line endings; utils are supplied by the context.
   source = source.replace(/^import .*;\r?\n/, "");
@@ -42,7 +42,8 @@ async function boot(source = launcherSource) {
   get("gameModal").classList.add("hidden");
   const context = vm.createContext({
     ...utils, console, setTimeout, clearTimeout,
-    alert: (message) => alerts.push(String(message)), confirm: () => true,
+    alert: (message) => alerts.push(String(message)),
+    confirm: options.confirm || (() => true),
     document: { getElementById: get, querySelectorAll: () => [], createElement: (tag) => new Input(tag) },
     window: { __TAURI__: {
       core: {
@@ -53,6 +54,11 @@ async function boot(source = launcherSource) {
             case "get_data": return structuredClone(state.data);
             case "get_active_session": return { running: false };
             case "extract_exe_icon": return state.extractIcon();
+            case "remove_game": {
+              const index = state.data.games.findIndex((item) => item.id === args.gameId);
+              if (index >= 0) state.data.games.splice(index, 1);
+              return structuredClone(state.data);
+            }
             case "add_or_update_game": {
               const game = structuredClone(args.game);
               const index = state.data.games.findIndex((item) => item.id === game.id);
@@ -68,7 +74,10 @@ async function boot(source = launcherSource) {
         },
       },
       event: { listen: (name, fn) => { handlers[name] = fn; } },
-      dialog: { open: async () => state.selection },
+      dialog: {
+        open: async (dialogOptions) =>
+          state.openDialog ? state.openDialog(dialogOptions) : state.selection,
+      },
     } },
   });
   vm.runInContext(source, context, { filename: "main.js" });
@@ -79,6 +88,8 @@ async function boot(source = launcherSource) {
     edit: () => get("gamesGrid").children[0].children[1].children[1].handlers.click(),
     reload: async () => { handlers["library-updated"](); await nextFrames(70); },
     save: () => get("saveGameBtn").handlers.click(),
+    remove: () => get("gamesGrid").children[0].children[1].children[2].handlers.click(),
+    browseExe: () => get("browseExeBtn").handlers.click(),
   };
 }
 
@@ -157,4 +168,35 @@ test("canceling during icon extraction cannot save values from a different modal
   assert.equal(app.get("gameModal").classList.contains("hidden"), false);
   assert.equal(app.get("gameName").value, "Different game");
   assert.equal(app.get("saveGameBtn").disabled, false);
+});
+
+test("canceling the remove dialog keeps the game (async confirm)", async () => {
+  const app = await boot(launcherSource, { confirm: async () => false });
+  await app.remove();
+  assert.equal(
+    app.calls.some(([command]) => command === "remove_game"),
+    false,
+    "a cancelled dialog must not call remove_game"
+  );
+  assert.equal(app.state.data.games.length, 1);
+});
+
+test("confirming the remove dialog removes the game (async confirm)", async () => {
+  const app = await boot(launcherSource, { confirm: () => Promise.resolve(true) });
+  await app.remove();
+  assert.equal(app.calls.some(([command]) => command === "remove_game"), true);
+  assert.equal(app.state.data.games.length, 0);
+});
+
+test("an executable picked after the modal reopened is not written into it", async () => {
+  const app = await boot();
+  let resolvePick;
+  app.state.openDialog = () => new Promise((resolve) => { resolvePick = resolve; });
+  const opening = app.browseExe();
+  app.get("cancelModalBtn").handlers.click();
+  app.get("addGameBtn").handlers.click();
+  resolvePick("C:/late.exe");
+  await opening;
+  assert.equal(app.get("gameExe").value, "");
+  assert.equal(app.get("gameName").value, "");
 });

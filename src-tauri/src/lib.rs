@@ -12,6 +12,7 @@ use process_mgr::{ActiveSessionInfo, ProcessManager};
 use state::{generate_id, set_auto_start, AppState, GameEntry, LauncherData, Settings};
 #[cfg(target_os = "windows")]
 use std::path::Path;
+use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Listener, Manager, PhysicalPosition, PhysicalSize, WindowEvent};
@@ -270,7 +271,7 @@ fn remove_game(app: AppHandle, game_id: String) -> Result<LauncherData, String> 
 }
 
 #[tauri::command(async)]
-fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, String> {
+fn save_settings(app: AppHandle, mut settings: Settings) -> Result<Settings, String> {
     if !settings.ui_volume.is_finite() || !(0.0..=1.0).contains(&settings.ui_volume) {
         return Err("UI volume must be between 0 and 1.".to_string());
     }
@@ -278,26 +279,28 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, String>
     let _settings_guard = state.settings_update.lock().map_err(|e| e.to_string())?;
     let pm = app.state::<ProcessManager>();
     let _lifecycle = pm.lifecycle.lock().map_err(|e| e.to_string())?;
+    // The OSD toggle is owned by toggle_rtss_osd; a settings save must never
+    // revert it with a value the form does not know about.
+    settings.osd_on = *state.osd_on.lock().map_err(|e| e.to_string())?;
     let previous = data_snapshot(&app)?.settings;
     let auto_start_changed = previous.auto_start != settings.auto_start;
 
-    if auto_start_changed {
-        set_auto_start(settings.auto_start)?;
-    }
-    if let Err(save_error) = state.update(|data| {
+    // Persist first: a Task Scheduler failure must never discard the other
+    // settings the player just changed.
+    state.update(|data| {
         data.settings = settings.clone();
-    }) {
-        if auto_start_changed {
-            if let Err(rollback_error) = set_auto_start(previous.auto_start) {
-                return Err(format!(
-                    "{save_error}; additionally could not restore the previous startup setting: {rollback_error}"
-                ));
-            }
-        }
-        return Err(save_error);
-    }
-
+    })?;
     let _ = app.emit("library-updated", ());
+
+    if auto_start_changed {
+        if let Err(e) = set_auto_start(settings.auto_start) {
+            // Keep the stored flag honest: the Windows entry was not changed.
+            let _ = state.update(|data| data.settings.auto_start = previous.auto_start);
+            return Err(format!(
+                "Settings saved, but the Windows startup entry could not be updated: {e}"
+            ));
+        }
+    }
     Ok(settings)
 }
 
@@ -329,21 +332,37 @@ fn force_kill_game(app: AppHandle) -> Result<ActiveSessionInfo, String> {
     process_mgr::force_kill_current(app)
 }
 
-#[tauri::command]
-fn toggle_rtss_osd(state: tauri::State<'_, AppState>) -> Result<bool, String> {
+/// Sends Ctrl+Q to RTSS, which takes ~85 ms of sleeps, so this must never run
+/// on the main thread. The new state is persisted so a restart agrees with RTSS.
+#[tauri::command(async)]
+fn toggle_rtss_osd(app: AppHandle) -> Result<bool, String> {
     windows_ops::send_ctrl_q()?;
-    let mut on = state.osd_on.lock().map_err(|e| e.to_string())?;
-    *on = !*on;
+    let state = app.state::<AppState>();
+    let value = {
+        let mut on = state.osd_on.lock().map_err(|e| e.to_string())?;
+        *on = !*on;
+        *on
+    };
+    if let Err(e) = persist_osd_state(&app, value) {
+        emit_error(&app, e);
+    }
+    Ok(value)
+}
+
+#[tauri::command(async)]
+fn get_osd_state(app: AppHandle) -> Result<bool, String> {
+    let on = app.state::<AppState>().osd_on.lock().map_err(|e| e.to_string())?;
     Ok(*on)
 }
 
-#[tauri::command]
-fn get_osd_state(state: tauri::State<'_, AppState>) -> Result<bool, String> {
-    let on = state.osd_on.lock().map_err(|e| e.to_string())?;
-    Ok(*on)
+/// Stores the OSD flag in settings.json so it survives a restart.
+fn persist_osd_state(app: &AppHandle, value: bool) -> Result<(), String> {
+    app.state::<AppState>()
+        .update(|data| data.settings.osd_on = value)
+        .map_err(|e| format!("The OSD state could not be saved: {e}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn bar_resize(
     app: AppHandle,
     game_count: usize,
@@ -362,12 +381,12 @@ fn bar_resize(
     );
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn hide_bar(app: AppHandle) -> Result<(), String> {
     hide_bar_internal(&app, true)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn hide_main_window(app: AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
@@ -391,7 +410,14 @@ fn position_compact_bar(
     modal_open: bool,
 ) {
     if let Some(bar) = app.get_webview_window("bar") {
-        if let Ok(Some(monitor)) = bar.primary_monitor() {
+        // Follow the display the bar is actually on; the primary monitor is the
+        // wrong target on a multi-monitor desktop.
+        let monitor = bar
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| bar.primary_monitor().ok().flatten());
+        if let Some(monitor) = monitor {
             let m_pos = monitor.position();
             let m_size = monitor.size();
             let scale = monitor.scale_factor();
@@ -436,6 +462,45 @@ fn position_compact_bar(
     }
 }
 
+/// Returns the overlay window, recreating it if it was destroyed (for example
+/// by a display reset or a crash in the webview process). Without this the bar
+/// could never be opened again for the rest of the session.
+fn bar_window(app: &AppHandle) -> Result<(tauri::WebviewWindow, bool), String> {
+    if let Some(bar) = app.get_webview_window("bar") {
+        return Ok((bar, false));
+    }
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "bar")
+        .cloned()
+        .ok_or_else(|| "The T-BAR overlay window is not configured.".to_string())?;
+    let bar = tauri::WebviewWindowBuilder::from_config(app, &config)
+        .and_then(|builder| builder.build())
+        .map_err(|e| format!("Could not recreate the T-BAR overlay window: {e}"))?;
+    if let Ok(mut geometry) = app.state::<AppState>().bar_geometry.lock() {
+        *geometry = None;
+    }
+    attach_bar_close_handler(app, &bar);
+    Ok((bar, true))
+}
+
+/// Closing the bar (Alt+F4, a stray window close, or the OS) must behave like
+/// the normal hide path: resume the game and hand focus back to it.
+fn attach_bar_close_handler(app: &AppHandle, bar: &tauri::WebviewWindow) {
+    let handle = app.clone();
+    bar.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            if let Err(e) = hide_bar_internal(&handle, true) {
+                emit_error(&handle, e);
+            }
+        }
+    });
+}
+
 fn show_bar_internal(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     let _operation = state.bar_operation.lock().map_err(|e| e.to_string())?;
@@ -459,6 +524,8 @@ fn show_bar_internal(app: &AppHandle) -> Result<(), String> {
 
     pm.suspend_active_if_running(app)?;
     let show_result = (|| -> Result<(), String> {
+        // The window must exist before it can be measured and positioned.
+        let (bar, created) = bar_window(app)?;
         position_compact_bar(
             app,
             data.games.len(),
@@ -468,9 +535,6 @@ fn show_bar_internal(app: &AppHandle) -> Result<(), String> {
             false,
         );
 
-        let bar = app
-            .get_webview_window("bar")
-            .ok_or_else(|| "The T-BAR overlay window is unavailable.".to_string())?;
         #[cfg(target_os = "windows")]
         {
             let hwnd = bar
@@ -485,6 +549,23 @@ fn show_bar_internal(app: &AppHandle) -> Result<(), String> {
         }
         *state.bar_visible.lock().map_err(|e| e.to_string())? = true;
         let _ = app.emit_to("bar", "bar-opened", ());
+        if created {
+            // A freshly created webview is still loading bar.html, so repeat the
+            // open event once its scripts are listening.
+            let handle = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(BAR_OPEN_REPLAY);
+                let still_visible = handle
+                    .state::<AppState>()
+                    .bar_visible
+                    .lock()
+                    .map(|visible| *visible)
+                    .unwrap_or(false);
+                if still_visible {
+                    let _ = handle.emit_to("bar", "bar-opened", ());
+                }
+            });
+        }
         Ok(())
     })();
 
@@ -559,6 +640,12 @@ fn hide_bar_internal(app: &AppHandle, restore_focus: bool) -> Result<(), String>
     Ok(())
 }
 
+/// How long the overlay's close animation is given to report back before the
+/// native path closes the bar itself.
+const BAR_CLOSE_FALLBACK: Duration = Duration::from_millis(450);
+/// Grace period before replaying `bar-opened` to a freshly recreated webview.
+const BAR_OPEN_REPLAY: Duration = Duration::from_millis(600);
+
 fn toggle_bar(app: &AppHandle) {
     let is_open = app
         .state::<AppState>()
@@ -568,6 +655,24 @@ fn toggle_bar(app: &AppHandle) {
         .unwrap_or(false);
     if is_open {
         let _ = app.emit_to("bar", "bar-close", ());
+        // The frontend animates and then calls hide_bar. If that never happens
+        // (wedged webview, crashed script) the game would stay paused behind an
+        // invisible window, so fall back to closing it natively.
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(BAR_CLOSE_FALLBACK);
+            let still_visible = handle
+                .state::<AppState>()
+                .bar_visible
+                .lock()
+                .map(|visible| *visible)
+                .unwrap_or(false);
+            if still_visible {
+                if let Err(e) = hide_bar_internal(&handle, true) {
+                    emit_error(&handle, e);
+                }
+            }
+        });
     } else if let Err(e) = show_bar_internal(app) {
         open_main_window(app);
         emit_error(app, e);
@@ -605,9 +710,11 @@ pub fn run() {
         }
     };
 
+    install_panic_hook();
+
     // Config windows can load and invoke commands before setup() runs.
     // Every state they access must therefore be registered on the Builder.
-    tauri::Builder::default()
+    let app = match tauri::Builder::default()
         .manage(app_state)
         .manage(OverlayManager::new())
         .manage(ProcessManager::new())
@@ -664,12 +771,18 @@ pub fn run() {
                 }
             }
 
+            if let Some(bar) = app.get_webview_window("bar") {
+                attach_bar_close_handler(app.handle(), &bar);
+            }
+
             let handle = app.handle().clone();
             app.listen("home-button-toggle", move |_| {
                 toggle_bar(&handle);
             });
             #[cfg(target_os = "windows")]
             gamepad::spawn_gamepad_listener(app.handle().clone());
+            // Reconciles sessions whose watcher thread disappeared.
+            process_mgr::spawn_watchdog(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -690,6 +803,60 @@ pub fn run() {
             hide_bar,
             hide_main_window,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running T-BAR");
+        .build(tauri::generate_context!());
+
+    let app = match app {
+        Ok(app) => app,
+        Err(e) => {
+            // A release build has no console, so this is the only visible report.
+            windows_ops::show_startup_error(&format!("T-BAR could not start: {e}"));
+            std::process::exit(1);
+        }
+    };
+
+    app.run(|handle, event| match event {
+        // Clean up before the event loop tears the windows down.
+        tauri::RunEvent::ExitRequested { .. } => shutdown_cleanup(handle),
+        // Last chance: never leave the game paused behind a closed app.
+        tauri::RunEvent::Exit => handle.state::<ProcessManager>().resume_for_shutdown(),
+        tauri::RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::Destroyed,
+            ..
+        } if label == "bar" => {
+            // The overlay vanished without going through hide_bar.
+            if let Ok(mut visible) = handle.state::<AppState>().bar_visible.lock() {
+                *visible = false;
+            }
+            if let Err(e) = handle.state::<ProcessManager>().resume_if_suspended() {
+                eprintln!("Could not resume the game after the overlay closed: {e}");
+            }
+        }
+        _ => {}
+    });
+}
+
+/// Release builds run without a console (`windows_subsystem = "windows"`), so a
+/// panic would otherwise end the process silently.
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !cfg!(debug_assertions) {
+            windows_ops::show_error_box(
+                "T-BAR stopped",
+                &format!("T-BAR hit an unexpected error and has to close.\n\n{info}"),
+            );
+        }
+        previous(info);
+    }));
+}
+
+/// Best-effort cleanup on the way out: resume a paused game, close only the
+/// overlay tools T-BAR started, and drop icons nothing references any more.
+fn shutdown_cleanup(app: &AppHandle) {
+    app.state::<ProcessManager>().resume_for_shutdown();
+    if let Err(e) = app.state::<OverlayManager>().close_owned() {
+        eprintln!("Could not close overlay tools on exit: {e}");
+    }
+    app.state::<AppState>().prune_icon_cache();
 }
