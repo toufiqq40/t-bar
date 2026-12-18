@@ -7,10 +7,12 @@ import * as utils from "../src/utils.js";
 
 // Separate VM per test: exercise the real launcher event handlers, not copies
 // of its state-management logic. No production exports are needed for testing.
-const source = fs.readFileSync(new URL("../src/main.js", import.meta.url), "utf8")
-  .replace(/^import .*;\n/, "");
+const launcherSource = fs.readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
 
-async function boot() {
+async function boot(source = launcherSource) {
+  // Git may check out CRLF on Windows. Remove the import for the classic-script
+  // VM regardless of checkout line endings; utils are supplied by the context.
+  source = source.replace(/^import .*;\r?\n/, "");
   const nodes = new Map();
   const handlers = {};
   const calls = [];
@@ -78,6 +80,15 @@ async function boot() {
     reload: async () => { handlers["library-updated"](); await nextFrames(70); },
     save: () => get("saveGameBtn").handlers.click(),
   };
+}
+
+for (const [name, newline] of [["LF", "\n"], ["CRLF", "\r\n"]]) {
+  test(`launcher VM boots with ${name} checkout line endings`, async () => {
+    const app = await boot(launcherSource.replace(/\r?\n/g, newline));
+    assert.equal(app.alerts.length, 0);
+    app.edit();
+    assert.equal(app.get("gameName").value, "Game");
+  });
 }
 
 test("reused cards edit the latest executable, arguments, directory and tracking path", async () => {
