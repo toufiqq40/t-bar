@@ -8,9 +8,9 @@ export function barZoneItems(zone, games, actions) {
 }
 
 /**
- * Axis-specific navigation for the two normal-bar columns.
- * Horizontal input always targets games; vertical input always targets actions.
- * Actions wrap at both ends. Confirmation dialogs are handled separately.
+ * Spatial navigation for the two normal-bar columns. Right from the last game
+ * enters the actions; Left returns to games. Action Up/Down navigation wraps.
+ * Confirmation dialogs are handled separately by bar.js.
  */
 export function barNavigationTarget({
   zone,
@@ -20,6 +20,7 @@ export function barNavigationTarget({
   gameCount,
   actionCount,
   preferredGameIndex = 0,
+  preferredActionIndex = 0,
 }) {
   const step = Math.sign(delta) || 0;
   const currentZone =
@@ -34,35 +35,37 @@ export function barNavigationTarget({
   const currentIndex = clampIndex(index, count);
   const current = { zone: currentZone, index: currentIndex };
 
-  if (step === 0) return current;
+  if (step === 0 || count === 0) return current;
 
-  if (direction === "horizontal") {
-    if (gameCount === 0) return current;
-    if (currentZone !== "games") {
+  if (currentZone === "actions") {
+    if (direction === "vertical") {
+      return {
+        zone: "actions",
+        index: (currentIndex + step + actionCount) % actionCount,
+      };
+    }
+    if (direction === "horizontal" && step < 0 && gameCount > 0) {
       return {
         zone: "games",
         index: clampIndex(preferredGameIndex, gameCount),
       };
     }
-    return {
-      zone: "games",
-      index: clampIndex(currentIndex + step, gameCount),
-    };
+    return current;
   }
 
-  if (direction === "vertical") {
-    if (actionCount === 0) return current;
-    if (currentZone !== "actions") {
-      return {
-        zone: "actions",
-        index: step < 0 ? actionCount - 1 : 0,
-      };
-    }
+  if (direction !== "horizontal") return current;
+
+  if (step < 0) {
+    return { zone: "games", index: clampIndex(currentIndex - 1, gameCount) };
+  }
+  if (currentIndex < gameCount - 1) {
+    return { zone: "games", index: currentIndex + 1 };
+  }
+  if (actionCount > 0) {
     return {
       zone: "actions",
-      index: (currentIndex + step + actionCount) % actionCount,
+      index: clampIndex(preferredActionIndex, actionCount),
     };
   }
-
   return current;
 }

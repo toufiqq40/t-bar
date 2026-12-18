@@ -339,6 +339,7 @@ function navigateBar(direction, delta) {
     gameCount: games.length,
     actionCount: actions.length,
     preferredGameIndex: zoneFocusIndices.games,
+    preferredActionIndex: zoneFocusIndices.actions,
   });
   if (target.zone === focusZone && target.index === focusIndex) return;
   focusZone = target.zone;

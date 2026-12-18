@@ -325,18 +325,16 @@ fn force_kill_game(app: AppHandle) -> Result<ActiveSessionInfo, String> {
     process_mgr::force_kill_current(app)
 }
 
-#[tauri::command(async)]
-fn toggle_rtss_osd(app: AppHandle) -> Result<bool, String> {
+#[tauri::command]
+fn toggle_rtss_osd(state: tauri::State<'_, AppState>) -> Result<bool, String> {
     windows_ops::send_ctrl_q()?;
-    let state = app.state::<AppState>();
     let mut on = state.osd_on.lock().map_err(|e| e.to_string())?;
     *on = !*on;
     Ok(*on)
 }
 
-#[tauri::command(async)]
-fn get_osd_state(app: AppHandle) -> Result<bool, String> {
-    let state = app.state::<AppState>();
+#[tauri::command]
+fn get_osd_state(state: tauri::State<'_, AppState>) -> Result<bool, String> {
     let on = state.osd_on.lock().map_err(|e| e.to_string())?;
     Ok(*on)
 }
@@ -360,7 +358,7 @@ fn bar_resize(
     );
 }
 
-#[tauri::command(async)]
+#[tauri::command]
 fn hide_bar(app: AppHandle) -> Result<(), String> {
     hide_bar_internal(&app, true)
 }
@@ -495,7 +493,6 @@ fn hide_bar_internal(app: &AppHandle, restore_focus: bool) -> Result<(), String>
     let state = app.state::<AppState>();
     let _operation = state.bar_operation.lock().map_err(|e| e.to_string())?;
     let pm = app.state::<ProcessManager>();
-    pm.resume_if_suspended()?;
 
     let was_open = {
         let mut visible = state.bar_visible.lock().map_err(|e| e.to_string())?;
@@ -511,6 +508,8 @@ fn hide_bar_internal(app: &AppHandle, restore_focus: bool) -> Result<(), String>
         let _ = bar.hide();
     }
 
+    // Preserve the original focus sequence: hide, resume, then restore focus.
+    let resume_result = pm.resume_if_suspended();
     if was_open && restore_focus {
         #[cfg(target_os = "windows")]
         {
@@ -518,6 +517,7 @@ fn hide_bar_internal(app: &AppHandle, restore_focus: bool) -> Result<(), String>
             windows_ops::restore_foreground_hwnd(previous);
         }
     }
+    resume_result?;
     Ok(())
 }
 
@@ -593,10 +593,7 @@ pub fn run() {
                 .tooltip("T-BAR")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open_main" => open_main_window(app),
-                    "toggle_bar" => {
-                        let app = app.clone();
-                        std::thread::spawn(move || toggle_bar(&app));
-                    }
+                    "toggle_bar" => toggle_bar(app),
                     "quit" => {
                         let app = app.clone();
                         std::thread::spawn(move || quit(&app));
@@ -631,8 +628,7 @@ pub fn run() {
 
             let handle = app.handle().clone();
             app.listen("home-button-toggle", move |_| {
-                let handle = handle.clone();
-                std::thread::spawn(move || toggle_bar(&handle));
+                toggle_bar(&handle);
             });
             #[cfg(target_os = "windows")]
             gamepad::spawn_gamepad_listener(app.handle().clone());

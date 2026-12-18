@@ -14,10 +14,10 @@ function navigate(overrides = {}) {
   });
 }
 
-test("left and right move only through game icons and stay within their bounds", () => {
+test("left and right traverse games and right enters actions only at the last game", () => {
   assert.deepEqual(navigate(), { zone: "games", index: 1 });
   assert.deepEqual(navigate({ index: 1 }), { zone: "games", index: 2 });
-  assert.deepEqual(navigate({ index: 2 }), { zone: "games", index: 2 });
+  assert.deepEqual(navigate({ index: 2 }), { zone: "actions", index: 0 });
   assert.deepEqual(navigate({ direction: "horizontal", delta: -1 }), {
     zone: "games",
     index: 0,
@@ -25,14 +25,14 @@ test("left and right move only through game icons and stay within their bounds",
   assert.deepEqual(navigate({ index: 2, delta: -1 }), { zone: "games", index: 1 });
 });
 
-test("vertical input enters the action column at the nearest end", () => {
+test("vertical input does not enter or move within games", () => {
   assert.deepEqual(navigate({ index: 1, direction: "vertical", delta: 1 }), {
-    zone: "actions",
-    index: 0,
+    zone: "games",
+    index: 1,
   });
   assert.deepEqual(navigate({ index: 1, direction: "vertical", delta: -1 }), {
-    zone: "actions",
-    index: 2,
+    zone: "games",
+    index: 1,
   });
 });
 
@@ -65,19 +65,22 @@ test("up and down wrap through all visible right-side actions", () => {
   );
 });
 
-test("either horizontal direction returns from actions to the remembered game", () => {
+test("left returns to the remembered game and right stays in actions", () => {
   assert.deepEqual(
     navigate({ zone: "actions", index: 1, delta: -1, preferredGameIndex: 2 }),
     { zone: "games", index: 2 }
   );
   assert.deepEqual(
     navigate({ zone: "actions", index: 1, delta: 1, preferredGameIndex: 2 }),
-    { zone: "games", index: 2 }
+    { zone: "actions", index: 1 }
   );
-  assert.deepEqual(
-    navigate({ zone: "actions", index: 1, delta: 1, preferredGameIndex: 0 }),
-    { zone: "games", index: 0 }
-  );
+});
+
+test("right returns to the remembered action when re-entering the column", () => {
+  assert.deepEqual(navigate({ index: 2, preferredActionIndex: 1 }), {
+    zone: "actions",
+    index: 1,
+  });
 });
 
 test("changing columns also switches the active item list", () => {
@@ -88,10 +91,7 @@ test("changing columns also switches the active item list", () => {
 });
 
 test("empty columns and zero input are handled without invalid focus", () => {
-  assert.deepEqual(
-    navigate({ index: 2, actionCount: 0, direction: "vertical", delta: 1 }),
-    { zone: "games", index: 2 }
-  );
+  assert.deepEqual(navigate({ index: 2, actionCount: 0 }), { zone: "games", index: 2 });
   assert.deepEqual(
     navigate({ gameCount: 0, zone: "actions", index: 1, delta: -1 }),
     { zone: "actions", index: 1 }
