@@ -52,7 +52,8 @@ jobs:
           if [ -f rust-output.log ]; then
             node --input-type=module -e '
               import fs from "node:fs";
-              const output = fs.readFileSync("rust-output.log", "utf8").slice(-13000);
+              const ansi = /\u001b\[[0-9;]*m/g;
+              const output = fs.readFileSync("rust-output.log", "utf8").replace(ansi, "").slice(-3400);
               const escaped = output.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
               console.log("::error title=Rust build output::" + escaped);
             '
