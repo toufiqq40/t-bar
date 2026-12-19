@@ -5,7 +5,7 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect, InvalidateRect,
     SetBkMode, SetTextColor, TextOutW, PAINTSTRUCT, TRANSPARENT,
@@ -86,7 +86,7 @@ pub fn create(app: AppHandle) -> Result<(), String> {
         )
     };
     if hwnd.is_null() {
-        return Err("Could not create native session HUD".into());
+        return Err(format!("Could not create native session HUD (Win32 error {})", unsafe { GetLastError() }));
     }
     WINDOW.store(hwnd as isize, Ordering::Release);
     unsafe { SetTimer(hwnd, 1, 1000, None) };
