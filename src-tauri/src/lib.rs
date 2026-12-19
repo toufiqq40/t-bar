@@ -64,12 +64,27 @@ fn exit_overlay_tools(app: AppHandle) -> Result<OverlayStatus, String> {
     }
 }
 
+/// True when `path` begins with the complete 8-byte PNG signature. A
+/// nonzero size alone is not enough: a partially written extraction must
+/// never pass as a valid cached icon.
+#[cfg(any(test, target_os = "windows"))]
+fn is_valid_png(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut header = [0u8; 8];
+    match std::fs::File::open(path) {
+        Ok(mut file) => file.read_exact(&mut header).is_ok() && header == PNG_SIGNATURE,
+        Err(_) => false,
+    }
+}
+
 #[tauri::command(async)]
 fn extract_exe_icon(app: AppHandle, exe_path: String) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
+        use std::sync::atomic::{AtomicU64, Ordering};
 
         let exe = Path::new(&exe_path);
         if !exe.is_file() {
@@ -107,12 +122,23 @@ fn extract_exe_icon(app: AppHandle, exe_path: String) -> Result<String, String> 
             })
             .collect::<String>();
         let out_path = cache_dir.join(format!("{stem}_{path_hash:016x}.png"));
-        if std::fs::metadata(&out_path)
-            .map(|metadata| metadata.is_file() && metadata.len() > 0)
-            .unwrap_or(false)
-        {
-            return Ok(out_path.to_string_lossy().to_string());
+        if out_path.exists() {
+            if is_valid_png(&out_path) {
+                return Ok(out_path.to_string_lossy().to_string());
+            }
+            // Partial or corrupt entry from an earlier failed extraction:
+            // never treat it as a valid cached icon.
+            let _ = std::fs::remove_file(&out_path);
         }
+
+        // Extract to a temporary file and publish it atomically so a failed
+        // extraction can never leave a partial file at the final cache path.
+        static ICON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let tmp_path = cache_dir.join(format!(
+            "{stem}_{path_hash:016x}.{}.{}.tmp",
+            std::process::id(),
+            ICON_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
 
         let ps_script = r#"
 Add-Type -AssemblyName System.Drawing
@@ -189,7 +215,7 @@ if ($null -ne $bmp) {
 exit 1
 "#;
 
-        let status = windows_ops::hidden_command("powershell")
+        let status = match windows_ops::hidden_command("powershell")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -199,14 +225,35 @@ exit 1
                 ps_script,
             ])
             .env("ICON_SRC", &exe_path)
-            .env("ICON_OUT", out_path.to_string_lossy().as_ref())
+            .env("ICON_OUT", tmp_path.to_string_lossy().as_ref())
             .status()
-            .map_err(|e| format!("Icon extraction failed: {e}"))?;
+        {
+            Ok(status) => status,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("Icon extraction failed: {e}"));
+            }
+        };
 
-        if status.success() && out_path.exists() {
-            Ok(out_path.to_string_lossy().to_string())
-        } else {
-            Err("No embedded icon found in this .exe".to_string())
+        if !status.success() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("No embedded icon found in this .exe".to_string());
+        }
+        if !is_valid_png(&tmp_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("Icon extraction did not produce a valid PNG.".to_string());
+        }
+        match std::fs::rename(&tmp_path, &out_path) {
+            Ok(()) => Ok(out_path.to_string_lossy().to_string()),
+            Err(rename_error) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                // Another extraction may have published the same entry first.
+                if is_valid_png(&out_path) {
+                    Ok(out_path.to_string_lossy().to_string())
+                } else {
+                    Err(format!("Could not store the extracted icon: {rename_error}"))
+                }
+            }
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -329,9 +376,13 @@ fn force_kill_game(app: AppHandle) -> Result<ActiveSessionInfo, String> {
     process_mgr::force_kill_current(app)
 }
 
-#[tauri::command]
-fn toggle_rtss_osd(state: tauri::State<'_, AppState>) -> Result<bool, String> {
+/// Runs on the async runtime (not the UI thread): send_ctrl_q deliberately
+/// sleeps while the key sequence plays out, and the sequence itself is
+/// serialized by a dedicated mutex inside send_ctrl_q.
+#[tauri::command(async)]
+fn toggle_rtss_osd(app: AppHandle) -> Result<bool, String> {
     windows_ops::send_ctrl_q()?;
+    let state = app.state::<AppState>();
     let mut on = state.osd_on.lock().map_err(|e| e.to_string())?;
     *on = !*on;
     Ok(*on)
@@ -692,4 +743,54 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running T-BAR");
+}
+
+#[cfg(test)]
+mod icon_cache_tests {
+    use super::is_valid_png;
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tbar-icon-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir.join(name)
+    }
+
+    #[test]
+    fn accepts_a_file_with_the_png_signature() {
+        let path = scratch("valid.png");
+        std::fs::write(&path, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0])
+            .expect("write");
+        assert!(is_valid_png(&path));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_a_nonempty_file_that_is_not_a_png() {
+        let path = scratch("garbage.png");
+        std::fs::write(&path, b"<html>partial junk</html>").expect("write");
+        assert!(
+            !is_valid_png(&path),
+            "a nonempty partial file must not pass as a cached icon"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_empty_and_truncated_files() {
+        let empty = scratch("empty.png");
+        std::fs::write(&empty, b"").expect("write");
+        assert!(!is_valid_png(&empty));
+        let _ = std::fs::remove_file(&empty);
+
+        let truncated = scratch("truncated.png");
+        std::fs::write(&truncated, [0x89, b'P', b'N']).expect("write");
+        assert!(!is_valid_png(&truncated));
+        let _ = std::fs::remove_file(&truncated);
+    }
+
+    #[test]
+    fn rejects_a_missing_file() {
+        assert!(!is_valid_png(&scratch("missing.png")));
+    }
 }

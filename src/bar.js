@@ -40,6 +40,7 @@ const IDLE_SESSION = { running: false, game_id: null, game_name: null, elapsed_s
 let activeSession = { ...IDLE_SESSION };
 let overlayStatus = { rtss_running: false, owned_running: false };
 let osdOn = true;
+const inFlightActions = new Set();
 let refreshGeneration = 0;
 let statusGeneration = 0;
 let statusPollInFlight = false;
@@ -616,71 +617,30 @@ async function activateItem(el) {
   focusElement(el);
   const action = el.dataset.action;
 
-  if (action === "launch") {
-    const clickedId = el.dataset.gameId;
-    const clickedName = el.dataset.gameName || "Game";
-    if (activeSession.running && activeSession.game_id === clickedId) {
-      await closeBar();
-      return;
-    }
-    if (activeSession.running && activeSession.game_id !== clickedId) {
-      playCue("select");
-      showConfirmCard({ mode: "switch", targetGameId: clickedId, targetGameName: clickedName });
-      return;
-    }
+  // Per-action in-flight guard: a rapid repeat of the same action is
+  // ignored while one is still running, but navigation and unrelated
+  // actions keep working. Cleared in finally so a failed operation
+  // releases it too.
+  if (action && inFlightActions.has(action)) return;
+  if (action) inFlightActions.add(action);
 
-    playCue("select");
-    try {
-      keepSession(await invoke("launch_game", { gameId: clickedId }));
-      stopStatusClock();
-      barOpenGeneration += 1;
-      isClosing = false;
-      resetIsland();
-      shell.classList.remove("open", "closing", "danger-mode");
-    } catch (err) {
-      reportError(err);
-    }
-  } else if (action === "osd") {
-    playCue("select");
-    try {
-      osdOn = await invoke("toggle_rtss_osd");
-      updateActionPills();
-    } catch (err) {
-      reportError(err);
-    }
-  } else if (action === "exit-tools") {
-    playCue("kill");
-    try {
-      const nextStatus = await invoke("exit_overlay_tools");
-      if (nextStatus) overlayStatus = nextStatus;
-      updateActionPills();
-      syncBarSize();
-      rebuildNav();
-    } catch (err) {
-      reportError(err);
-    }
-  } else if (action === "kill") {
-    playCue("select");
-    showConfirmCard({ mode: "kill" });
-  } else if (action === "confirm-no") {
-    playCue("move");
-    closeConfirmCard();
-  } else if (action === "confirm-yes") {
-    const stateObj = confirmState;
-    playCue("kill");
-    closeConfirmCard();
-    if (!stateObj) return;
-
-    if (stateObj.mode === "kill") {
-      try {
-        keepSession(await invoke("force_kill_game"));
-      } catch (err) {
-        reportError(err);
+  try {
+    if (action === "launch") {
+      const clickedId = el.dataset.gameId;
+      const clickedName = el.dataset.gameName || "Game";
+      if (activeSession.running && activeSession.game_id === clickedId) {
+        await closeBar();
+        return;
       }
-      await refreshAll();
-    } else if (stateObj.mode === "switch") {
+      if (activeSession.running && activeSession.game_id !== clickedId) {
+        playCue("select");
+        showConfirmCard({ mode: "switch", targetGameId: clickedId, targetGameName: clickedName });
+        return;
+      }
+
+      playCue("select");
       try {
-        keepSession(await invoke("switch_game", { gameId: stateObj.targetGameId }));
+        keepSession(await invoke("launch_game", { gameId: clickedId }));
         stopStatusClock();
         barOpenGeneration += 1;
         isClosing = false;
@@ -689,7 +649,59 @@ async function activateItem(el) {
       } catch (err) {
         reportError(err);
       }
+    } else if (action === "osd") {
+      playCue("select");
+      try {
+        osdOn = await invoke("toggle_rtss_osd");
+        updateActionPills();
+      } catch (err) {
+        reportError(err);
+      }
+    } else if (action === "exit-tools") {
+      playCue("kill");
+      try {
+        const nextStatus = await invoke("exit_overlay_tools");
+        if (nextStatus) overlayStatus = nextStatus;
+        updateActionPills();
+        syncBarSize();
+        rebuildNav();
+      } catch (err) {
+        reportError(err);
+      }
+    } else if (action === "kill") {
+      playCue("select");
+      showConfirmCard({ mode: "kill" });
+    } else if (action === "confirm-no") {
+      playCue("move");
+      closeConfirmCard();
+    } else if (action === "confirm-yes") {
+      const stateObj = confirmState;
+      playCue("kill");
+      closeConfirmCard();
+      if (!stateObj) return;
+
+      if (stateObj.mode === "kill") {
+        try {
+          keepSession(await invoke("force_kill_game"));
+        } catch (err) {
+          reportError(err);
+        }
+        await refreshAll();
+      } else if (stateObj.mode === "switch") {
+        try {
+          keepSession(await invoke("switch_game", { gameId: stateObj.targetGameId }));
+          stopStatusClock();
+          barOpenGeneration += 1;
+          isClosing = false;
+          resetIsland();
+          shell.classList.remove("open", "closing", "danger-mode");
+        } catch (err) {
+          reportError(err);
+        }
+      }
     }
+  } finally {
+    if (action) inFlightActions.delete(action);
   }
 }
 

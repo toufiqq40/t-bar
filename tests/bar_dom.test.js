@@ -221,6 +221,89 @@ test("a null session payload leaves the overlay working", async () => {
   }
 });
 
+test("per-action guards block duplicate launches without blocking other actions", async () => {
+  const stub = await boot({
+    session: { running: false, game_id: null, game_name: null, elapsed_seconds: 0 },
+  });
+  try {
+    stub.state.launchPending = true;
+    stub.handlers["bar-opened"]();
+    await nextFrames(150);
+
+    // Two rapid activations of the same action: only one IPC call.
+    const first = stub.handlers["bar-select"]();
+    const second = stub.handlers["bar-select"]();
+    await second;
+    assert.equal(
+      countCalls(stub, "launch_game"),
+      1,
+      "a duplicate launch must be ignored while one is in flight"
+    );
+
+    // Unrelated actions keep working while the launch is still running.
+    stub.handlers["bar-nav"]({ payload: 1 });
+    stub.handlers["bar-nav"]({ payload: 1 });
+    await stub.handlers["bar-select"]();
+    assert.equal(
+      countCalls(stub, "toggle_rtss_osd"),
+      1,
+      "an unrelated action must not be blocked by the in-flight launch"
+    );
+
+    stub.state.launchPending = false;
+    stub.state.resolveLaunch(null);
+    await first;
+    await nextFrames(20);
+
+    // The guard is released once the first launch settles.
+    stub.handlers["bar-nav"]({ payload: -1 });
+    stub.handlers["bar-nav"]({ payload: -1 });
+    await stub.handlers["bar-select"]();
+    assert.equal(
+      countCalls(stub, "launch_game"),
+      2,
+      "the guard must clear after the in-flight launch settles"
+    );
+  } finally {
+    stub.stopTimers();
+  }
+});
+
+test("rapid OSD toggles collapse into one in-flight request", async () => {
+  const stub = await boot();
+  try {
+    stub.state.osdTogglePending = true;
+    stub.handlers["bar-opened"]();
+    await nextFrames(150);
+
+    // Walk into the actions column: right through the last game, then
+    // right again so focus lands on the OSD pill.
+    stub.handlers["bar-nav"]({ payload: 1 });
+    stub.handlers["bar-nav"]({ payload: 1 });
+
+    const first = stub.handlers["bar-select"]();
+    const second = stub.handlers["bar-select"]();
+    await second;
+    assert.equal(
+      countCalls(stub, "toggle_rtss_osd"),
+      1,
+      "a second activation while one is in flight must not start another IPC call"
+    );
+
+    stub.state.osdTogglePending = false;
+    stub.state.resolveOsdToggle(false);
+    await first;
+    await nextFrames(20);
+    assert.equal(stub.registry.get("osdLabel").textContent, "OSD: OFF");
+
+    // Once the first toggle settles, the next activation toggles again.
+    await stub.handlers["bar-select"]();
+    assert.equal(countCalls(stub, "toggle_rtss_osd"), 2);
+  } finally {
+    stub.stopTimers();
+  }
+});
+
 test("keyboard activation does not double-fire after a mouse click", async () => {
   const stub = await boot();
   try {
