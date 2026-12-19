@@ -15,8 +15,8 @@ pub struct ProcessIdentity {
 use std::ffi::c_void;
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, HWND,
-    INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, HANDLE,
+    HWND, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -277,33 +277,98 @@ impl ProcessWaitHandle {
     }
 }
 
+/// One step of process enumeration: `Ok(true)` yielded an entry, `Ok(false)`
+/// reached the normal end of the list, and `Err` means the scan could not be
+/// trusted to be complete. A failed snapshot must never look like "no
+/// matching process" to game detection or session tracking.
 #[cfg(target_os = "windows")]
-fn with_processes(
+trait ProcessScan {
+    fn first(&mut self, entry: &mut PROCESSENTRY32W) -> Result<bool, String>;
+    fn next(&mut self, entry: &mut PROCESSENTRY32W) -> Result<bool, String>;
+}
+
+/// ERROR_NO_MORE_FILES is the documented end of ToolHelp enumeration; every
+/// other failure code must surface as an error instead of an empty scan.
+#[cfg(target_os = "windows")]
+fn check_enumeration_end(error: u32, call: &str) -> Result<(), String> {
+    if error == ERROR_NO_MORE_FILES {
+        Ok(())
+    } else {
+        Err(format!(
+            "Could not enumerate processes with {call} (Windows error {error})."
+        ))
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct ToolHelpScan {
+    snapshot: Handle,
+}
+
+#[cfg(target_os = "windows")]
+impl ToolHelpScan {
+    fn open() -> Result<Self, String> {
+        let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "Could not snapshot processes (Windows error {}).",
+                unsafe { GetLastError() }
+            ));
+        }
+        Ok(Self {
+            snapshot: Handle(raw),
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl ProcessScan for ToolHelpScan {
+    fn first(&mut self, entry: &mut PROCESSENTRY32W) -> Result<bool, String> {
+        if unsafe { Process32FirstW(self.snapshot.0, entry) } != 0 {
+            return Ok(true);
+        }
+        // Read the failure code immediately so a stale last-error cannot
+        // masquerade as the end of the list (or vice versa).
+        check_enumeration_end(unsafe { GetLastError() }, "Process32FirstW")?;
+        Ok(false)
+    }
+
+    fn next(&mut self, entry: &mut PROCESSENTRY32W) -> Result<bool, String> {
+        if unsafe { Process32NextW(self.snapshot.0, entry) } != 0 {
+            return Ok(true);
+        }
+        check_enumeration_end(unsafe { GetLastError() }, "Process32NextW")?;
+        Ok(false)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn walk_processes(
+    scan: &mut impl ProcessScan,
     mut visitor: impl FnMut(&PROCESSENTRY32W) -> Result<bool, String>,
 ) -> Result<(), String> {
-    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-        return Err(format!(
-            "Could not snapshot processes (Windows error {}).",
-            unsafe { GetLastError() }
-        ));
-    }
-    let snapshot = Handle(raw);
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
 
-    if unsafe { Process32FirstW(snapshot.0, &mut entry) } == 0 {
+    if !scan.first(&mut entry)? {
         return Ok(());
     }
     loop {
         if !visitor(&entry)? {
-            break;
+            return Ok(());
         }
-        if unsafe { Process32NextW(snapshot.0, &mut entry) } == 0 {
-            break;
+        if !scan.next(&mut entry)? {
+            return Ok(());
         }
     }
-    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn with_processes(
+    visitor: impl FnMut(&PROCESSENTRY32W) -> Result<bool, String>,
+) -> Result<(), String> {
+    let mut scan = ToolHelpScan::open()?;
+    walk_processes(&mut scan, visitor)
 }
 
 #[cfg(target_os = "windows")]
@@ -829,5 +894,148 @@ mod tests {
     fn rejects_unclosed_quotes_and_null_characters() {
         assert!(parse_args("--name \"unfinished").is_err());
         assert!(parse_args("bad\0arg").is_err());
+    }
+}
+
+/// Scripts the ToolHelp enumeration calls so failure paths can be tested
+/// without owning a real (and never-broken) process snapshot.
+#[cfg(all(test, target_os = "windows"))]
+mod enumeration_tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    #[derive(Clone)]
+    enum ScanStep {
+        Entry(u32),
+        End,
+        Fail(String),
+    }
+
+    struct FakeScan {
+        steps: Vec<ScanStep>,
+        index: usize,
+        calls: usize,
+    }
+
+    impl FakeScan {
+        fn new(steps: Vec<ScanStep>) -> Self {
+            Self {
+                steps,
+                index: 0,
+                calls: 0,
+            }
+        }
+
+        fn advance(&mut self, entry: &mut PROCESSENTRY32W) -> Result<bool, String> {
+            self.calls += 1;
+            let step = self.steps.get(self.index).cloned();
+            self.index += 1;
+            match step {
+                Some(ScanStep::Entry(pid)) => {
+                    entry.th32ProcessID = pid;
+                    Ok(true)
+                }
+                Some(ScanStep::End) => Ok(false),
+                Some(ScanStep::Fail(message)) => Err(message),
+                // An exhausted script behaves like the end of the list.
+                None => Ok(false),
+            }
+        }
+    }
+
+    impl ProcessScan for FakeScan {
+        fn first(&mut self, entry: &mut PROCESSENTRY32W) -> Result<bool, String> {
+            self.advance(entry)
+        }
+
+        fn next(&mut self, entry: &mut PROCESSENTRY32W) -> Result<bool, String> {
+            self.advance(entry)
+        }
+    }
+
+    #[test]
+    fn only_no_more_files_counts_as_a_clean_end_of_enumeration() {
+        assert_eq!(
+            check_enumeration_end(ERROR_NO_MORE_FILES, "Process32FirstW"),
+            Ok(())
+        );
+        let error = check_enumeration_end(ERROR_ACCESS_DENIED, "Process32FirstW").unwrap_err();
+        assert!(error.contains("Process32FirstW"), "{error}");
+        assert!(error.contains("Windows error 5"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_first_call_is_an_error_instead_of_an_empty_looking_scan() {
+        let mut scan = FakeScan::new(vec![ScanStep::Fail(
+            "Could not enumerate processes with Process32FirstW (Windows error 5).".into(),
+        )]);
+        let error = walk_processes(&mut scan, |_| Ok(true)).unwrap_err();
+        assert!(error.contains("Process32FirstW"), "{error}");
+    }
+
+    #[test]
+    fn a_mid_scan_failure_is_an_error_instead_of_a_partial_success() {
+        let mut scan = FakeScan::new(vec![
+            ScanStep::Entry(11),
+            ScanStep::Fail(
+                "Could not enumerate processes with Process32NextW (Windows error 5).".into(),
+            ),
+        ]);
+        let mut seen = Vec::new();
+        let result = walk_processes(&mut scan, |entry| {
+            seen.push(entry.th32ProcessID);
+            Ok(true)
+        });
+        assert!(result.is_err());
+        assert_eq!(seen, vec![11]);
+    }
+
+    #[test]
+    fn a_clean_end_after_visiting_entries_completes_normally() {
+        let mut scan = FakeScan::new(vec![ScanStep::Entry(3), ScanStep::Entry(4), ScanStep::End]);
+        let mut seen = Vec::new();
+        walk_processes(&mut scan, |entry| {
+            seen.push(entry.th32ProcessID);
+            Ok(true)
+        })
+        .expect("the documented end of the list must not be an error");
+        assert_eq!(seen, vec![3, 4]);
+    }
+
+    #[test]
+    fn an_empty_process_list_is_a_clean_result() {
+        let mut scan = FakeScan::new(vec![ScanStep::End]);
+        walk_processes(&mut scan, |_: &PROCESSENTRY32W| -> Result<bool, String> {
+            panic!("an empty scan must not invoke the visitor");
+        })
+        .expect("an empty list is not a scan failure");
+    }
+
+    #[test]
+    fn the_visitor_can_stop_the_scan_early() {
+        let mut scan = FakeScan::new(vec![
+            ScanStep::Entry(1),
+            ScanStep::Entry(2),
+            ScanStep::Entry(3),
+        ]);
+        let mut seen = Vec::new();
+        walk_processes(&mut scan, |entry| {
+            seen.push(entry.th32ProcessID);
+            Ok(entry.th32ProcessID != 2)
+        })
+        .expect("stopping early is a clean result");
+        assert_eq!(seen, vec![1, 2]);
+        assert_eq!(scan.calls, 2, "the third entry must never be requested");
+    }
+
+    #[test]
+    fn live_enumeration_reports_processes_without_false_failures() {
+        let mut seen = 0usize;
+        with_processes(|_| {
+            seen += 1;
+            Ok(true)
+        })
+        .expect("a live ToolHelp scan must distinguish the end of the list from a failure");
+        assert!(seen > 0, "the process list must not appear empty on Windows");
     }
 }
