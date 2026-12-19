@@ -2,6 +2,8 @@
 mod gamepad;
 #[cfg(target_os = "windows")]
 mod native_window;
+#[cfg(target_os = "windows")]
+mod native_forms;
 mod launch_plan;
 mod overlay;
 mod process_mgr;
@@ -12,7 +14,7 @@ mod windows_ops;
 
 use overlay::{OverlayManager, OverlayStatus};
 use process_mgr::{ActiveSessionInfo, ProcessManager};
-use state::{generate_id, set_auto_start, AppState, GameEntry, LauncherData, Settings};
+use state::{generate_id, set_auto_start, AppState, GameEntry, LauncherData, Settings, UiEvent};
 #[cfg(target_os = "windows")]
 use std::path::Path;
 use tauri::menu::{Menu, MenuItem};
@@ -20,7 +22,9 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Listener, Manager, PhysicalPosition, PhysicalSize};
 
 fn emit_error(app: &AppHandle, message: impl Into<String>) {
-    let _ = app.emit("app-error", message.into());
+    let message = message.into();
+    let _ = app.emit("app-error", message.clone());
+    app.state::<AppState>().notify_ui(UiEvent::AppError(message));
 }
 
 fn data_snapshot(app: &AppHandle) -> Result<LauncherData, String> {
@@ -55,6 +59,8 @@ fn exit_overlay_tools(app: AppHandle) -> Result<OverlayStatus, String> {
     match status {
         Ok(status) => {
             let _ = app.emit("overlay-status-changed", status.clone());
+            app.state::<AppState>()
+                .notify_ui(UiEvent::OverlayStatusChanged);
             match close_error {
                 Some(e) => Err(e),
                 None => Ok(status),
@@ -299,6 +305,7 @@ fn add_or_update_game(
         data.clone()
     })?;
     let _ = app.emit("library-updated", ());
+    app.state::<AppState>().notify_ui(UiEvent::LibraryUpdated);
     Ok(snapshot)
 }
 
@@ -318,6 +325,7 @@ fn remove_game(app: AppHandle, game_id: String) -> Result<LauncherData, String> 
         data.clone()
     })?;
     let _ = app.emit("library-updated", ());
+    app.state::<AppState>().notify_ui(UiEvent::LibraryUpdated);
     Ok(snapshot)
 }
 
@@ -350,6 +358,7 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, String>
     }
 
     let _ = app.emit("library-updated", ());
+    app.state::<AppState>().notify_ui(UiEvent::LibraryUpdated);
     Ok(settings)
 }
 
@@ -612,6 +621,15 @@ fn hide_bar_internal(app: &AppHandle, restore_focus: bool) -> Result<(), String>
 }
 
 fn toggle_bar(app: &AppHandle) {
+    #[cfg(target_os = "windows")]
+    if app.get_webview_window("bar").is_none() {
+        if native_window::is_visible() {
+            native_window::hide();
+        } else {
+            open_main_window(app);
+        }
+        return;
+    }
     let is_open = app
         .state::<AppState>()
         .bar_visible

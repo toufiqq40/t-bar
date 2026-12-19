@@ -7,14 +7,26 @@ remain in place. Closing the native window hides it; tray activation and a
 second application launch show it again. No WebView is created by the native
 launcher host.
 
-The launcher currently renders a basic GDI game grid, sorts running/recent/high
-playtime games first, displays playtime, and launches a game when its tile is
-clicked. This is a functional migration slice, not visual parity: Direct2D /
-DirectWrite styling, logos, running indicators, keyboard navigation, event-bus
-refresh, add/edit flows, settings, and the overlay bar are still pending. The
-existing `src/` frontend and tests remain the parity reference. Bar-specific
-Tauri WebView lookups have no corresponding window yet; do not consider
-bar/gameplay overlay behavior migrated.
+The launcher renders a native game grid sorted by running/recent/high-playtime,
+shows playtime and a running marker, and launches games from tiles. Keyboard
+arrows/Enter/Space and XInput navigation/select/close are connected. A local
+`UiEvent` sender registry mirrors library/session/error/overlay notifications
+while preserving the original Tauri emits; the native window thread receives
+posted repaint messages and refreshes the view. It also renders the date/time,
+active session timer, and a double-click-confirmed Force Kill action.
+
+The add/edit game and settings flows now use native modal windows with native
+EDIT, BUTTON, and checkbox controls plus the dialog plugin's native file picker.
+Playtime entry preserves the JavaScript round-trip/no-op and concurrent-playtime
+save behavior, and the settings form writes through the existing backend
+command logic. Browse callbacks are generation-guarded so a delayed picker
+cannot write into a later modal.
+
+This remains a functional migration slice, not visual parity: GDI is currently
+used for drawing, WIC logo rendering and Direct2D/DirectWrite parity are still
+pending, and the overlay bar is not migrated. The existing `src/` frontend and
+tests remain the parity reference. Bar-specific Tauri WebView lookups have no
+corresponding window yet; bar/gameplay overlay behavior is not migrated.
 
 ## Validation status
 

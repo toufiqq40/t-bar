@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +80,14 @@ pub struct LauncherData {
     pub settings: Settings,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiEvent {
+    GameStateChanged,
+    LibraryUpdated,
+    OverlayStatusChanged,
+    AppError(String),
+}
+
 pub struct AppState {
     pub data: Mutex<LauncherData>,
     pub data_path: PathBuf,
@@ -92,7 +100,19 @@ pub struct AppState {
     /// Last (width, height, x, y) applied to the overlay window. Re-applying an
     /// identical geometry makes Windows repaint the whole window for nothing.
     pub bar_geometry: Mutex<Option<(u32, u32, i32, i32)>>,
+    /// Local native-UI subscribers; kept alongside Tauri emits so WebView
+    /// clients and the headless native host observe the same state changes.
+    pub ui_listeners: Mutex<Vec<mpsc::Sender<UiEvent>>>,
 }
+
+impl AppState {
+    pub fn notify_ui(&self, event: UiEvent) {
+        if let Ok(mut listeners) = self.ui_listeners.lock() {
+            listeners.retain(|sender| sender.send(event.clone()).is_ok());
+        }
+    }
+}
+
 
 impl AppState {
     pub fn new() -> Result<Self, String> {
@@ -130,6 +150,7 @@ impl AppState {
             osd_on: Mutex::new(true),
             settings_update: Mutex::new(()),
             bar_geometry: Mutex::new(None),
+            ui_listeners: Mutex::new(Vec::new()),
         })
     }
 
@@ -309,6 +330,25 @@ pub fn set_auto_start(_enabled: bool) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn local_ui_events_reach_listeners_and_drop_disconnected_senders() {
+        let root = std::env::temp_dir().join(format!("tbar-ui-events-{}", generate_id()));
+        let user = root.join("user");
+        let cache = root.join("cache");
+        let legacy = root.join("legacy");
+        let state = AppState::from_directories(&user, &cache, &legacy).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (disconnected, disconnected_receiver) = mpsc::channel();
+        drop(disconnected_receiver);
+        state.ui_listeners.lock().unwrap().extend([sender, disconnected]);
+
+        state.notify_ui(UiEvent::LibraryUpdated);
+
+        assert_eq!(receiver.recv().unwrap(), UiEvent::LibraryUpdated);
+        assert_eq!(state.ui_listeners.lock().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
 
     #[test]
     fn partial_json_uses_defaults_without_losing_other_fields() {

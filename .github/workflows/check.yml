@@ -41,7 +41,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Rust tests
+        shell: bash
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml 2>&1 | tee rust-test-output.log
+      - name: Annotate Rust test failures
+        if: failure()
+        shell: bash
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            if (fs.existsSync("rust-test-output.log")) {
+              const output = fs.readFileSync("rust-test-output.log", "utf8").replace(new RegExp(String.fromCharCode(27) + "\\[[0-9;]*m", "g"), "");
+              const lines = output.split(/\r?\n/);
+              const errorLines = lines.flatMap((line, index) => /error(?:\[|:)|failed|could not compile|aborting|panicked|linker/i.test(line) ? [index] : []);
+              const selected = new Set();
+              for (const index of errorLines) for (let line = Math.max(0, index - 4); line <= Math.min(lines.length - 1, index + 5); line++) selected.add(line);
+              const excerpt = (selected.size ? [...selected].sort((a, b) => a - b).map(index => lines[index]) : lines.slice(-80)).join("\n").slice(-10000);
+              const escaped = excerpt.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+              console.log("::error title=Rust test output::" + escaped);
+            }
+          '
       - name: Build native launcher for smoke test
         run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml
       - name: Verify headless startup, single-instance show, WebView absence, and working set
