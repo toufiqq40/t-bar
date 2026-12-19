@@ -4,6 +4,8 @@ mod gamepad;
 mod native_window;
 #[cfg(target_os = "windows")]
 mod native_forms;
+#[cfg(target_os = "windows")]
+mod native_images;
 mod launch_plan;
 mod overlay;
 mod process_mgr;
