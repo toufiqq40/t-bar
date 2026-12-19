@@ -95,6 +95,7 @@ jobs:
           }
           '@
           $app = $null
+          $hudApp = $null
           try {
             # First instance is tray-only: it creates the hidden native HWND but
             # must not initialize WebView2.
@@ -134,22 +135,30 @@ jobs:
             if ($trayMb -gt 30) { throw "After-close working set exceeded 30 MB: $trayMb MB" }
             if (Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue) { throw 'WebView2 process found after closing the launcher' }
 
-            # A second-instance request toggles the native HUD without showing
-            # a WebView, matching the tray/controller activation path.
-            $hudRequest = Start-Process -FilePath $exe -ArgumentList '--show-native-hud' -PassThru -WindowStyle Hidden
-            try { Wait-Process -Id $hudRequest.Id -Timeout 15 } catch { }
-            Start-Sleep -Seconds 2
-            $hud = [NativeUiSmoke]::FindVisibleWindow([uint32]$app.Id, 'T-BAR Session HUD')
+            # Restart in HUD mode to exercise the native overlay window and
+            # its Escape-to-close path independently from the launcher HWND.
+            Stop-Process -Id $app.Id -Force
+            $app = $null
+            $hudOut = Join-Path $PWD 'native-hud.stdout.log'
+            $hudErr = Join-Path $PWD 'native-hud.stderr.log'
+            $hudApp = Start-Process -FilePath $exe -ArgumentList '--minimized --show-native-hud' -PassThru -WindowStyle Hidden -RedirectStandardOutput $hudOut -RedirectStandardError $hudErr
+            Start-Sleep -Seconds 5
+            $hudApp.Refresh()
+            if ($hudApp.HasExited) {
+              $details = Get-Content $hudErr -Raw -ErrorAction SilentlyContinue
+              throw "T-BAR exited during native HUD startup (exit $($hudApp.ExitCode)): $details"
+            }
+            $hud = [NativeUiSmoke]::FindVisibleWindow([uint32]$hudApp.Id, 'T-BAR Session HUD')
             if ($hud -eq [IntPtr]::Zero) { throw 'Native session HUD did not become visible' }
-            $hudMb = (Get-Process -Id $app.Id).WorkingSet64 / 1MB
+            $hudMb = (Get-Process -Id $hudApp.Id).WorkingSet64 / 1MB
             Write-Host ("Native session HUD working set: {0:N1} MB" -f $hudMb)
             if ($hudMb -gt 30) { throw "Native session HUD working set exceeded 30 MB: $hudMb MB" }
+            if (Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue) { throw 'WebView2 process found after opening the native session HUD' }
             [void][NativeUiSmoke]::SendMessage($hud, 0x0100, [IntPtr]27, [IntPtr]::Zero)
             Start-Sleep -Seconds 2
             if ([NativeUiSmoke]::IsWindowVisible($hud)) { throw 'Escape did not close the native session HUD' }
-            $app.Refresh()
-            if ($app.HasExited) { throw 'T-BAR exited after closing the native session HUD' }
-            if (Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue) { throw 'WebView2 process found after opening the native session HUD' }
+            $hudApp.Refresh()
+            if ($hudApp.HasExited) { throw 'T-BAR exited after closing the native session HUD' }
           } catch {
             $diagnostic = ($_ | Out-String).Trim()
             $encoded = $diagnostic.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
@@ -157,5 +166,6 @@ jobs:
             throw
           } finally {
             if ($app -and -not $app.HasExited) { Stop-Process -Id $app.Id -Force }
+            if ($hudApp -and -not $hudApp.HasExited) { Stop-Process -Id $hudApp.Id -Force }
             Get-Process -Name ps5-launcher -ErrorAction SilentlyContinue | Stop-Process -Force
           }

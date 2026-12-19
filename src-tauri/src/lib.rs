@@ -693,6 +693,7 @@ fn quit(app: &AppHandle) {
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     let start_minimized = args.iter().any(|a| a == "--minimized");
+    let start_with_native_hud = args.iter().any(|a| a == "--show-native-hud");
     let app_state = match AppState::new() {
         Ok(state) => state,
         Err(e) => {
@@ -728,12 +729,8 @@ pub fn run() {
         .manage(app_state)
         .manage(OverlayManager::new())
         .manage(ProcessManager::new())
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if args.iter().any(|argument| argument == "--show-native-hud") {
-                toggle_bar(app);
-            } else {
-                open_main_window(app);
-            }
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            open_main_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
@@ -774,7 +771,9 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             {
                 native_window::create(app.handle().clone()).map_err(std::io::Error::other)?;
-                if !start_minimized {
+                if start_with_native_hud {
+                    toggle_bar(app.handle());
+                } else if !start_minimized {
                     native_window::show();
                 }
             }
