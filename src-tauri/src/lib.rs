@@ -779,7 +779,7 @@ mod icon_cache_tests {
     #[test]
     fn rejects_empty_and_truncated_files() {
         let empty = scratch("empty.png");
-        std::fs::write(&empty, []).expect("write");
+        std::fs::write(&empty, b"").expect("write");
         assert!(!is_valid_png(&empty));
         let _ = std::fs::remove_file(&empty);
 

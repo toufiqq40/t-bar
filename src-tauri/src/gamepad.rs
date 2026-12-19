@@ -67,7 +67,7 @@ const XINPUT_PROBES: [XInputProbe; 2] = [
 /// hidden ordinal and falling back to the documented export so controller
 /// navigation keeps working when only the documented API is available.
 fn resolve_xinput(
-    lookup: impl Fn(XInputProbe) -> Option<*const c_void>,
+    mut lookup: impl FnMut(XInputProbe) -> Option<*const c_void>,
 ) -> Option<XInputGetStateExFn> {
     for probe in XINPUT_PROBES {
         if let Some(proc) = lookup(probe) {
