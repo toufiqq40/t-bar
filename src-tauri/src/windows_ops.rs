@@ -15,8 +15,8 @@ pub struct ProcessIdentity {
 use std::ffi::c_void;
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, HANDLE,
-    HWND, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
+    FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -419,41 +419,94 @@ fn path_key(path: &Path) -> String {
     resolved_path_key(&resolved)
 }
 
+/// Why a query against one process failed. Discovery (`find_process_by_path`,
+/// `find_process_among_paths`) skips candidates it cannot verify so a single
+/// protected name-collision cannot abort the whole search, while operations
+/// against an already identified process still surface access failures.
 #[cfg(target_os = "windows")]
-fn process_details(pid: u32) -> Result<Option<(PathBuf, u64)>, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessQueryError {
+    /// The process exited, or its PID was recycled, during enumeration.
+    Gone,
+    /// The process exists but refused the query — typically a protected
+    /// process that merely shares a candidate's executable filename.
+    Inaccessible(String),
+    /// A failure that is not attributable to one candidate process.
+    Fatal(String),
+}
+
+#[cfg(target_os = "windows")]
+impl ProcessQueryError {
+    /// Failures discovery may skip past; everything else aborts the scan.
+    fn skip_in_discovery(&self) -> bool {
+        matches!(self, Self::Gone | Self::Inaccessible(_))
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl std::fmt::Display for ProcessQueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gone => write!(f, "The process is no longer running."),
+            Self::Inaccessible(message) | Self::Fatal(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+/// Classifies an OpenProcess failure. ERROR_INVALID_PARAMETER is how Windows
+/// reports a dead or out-of-range PID; access denied on an unrelated
+/// candidate must not abort a search for a different process.
+#[cfg(target_os = "windows")]
+fn classify_open_failure(pid: u32, error: u32) -> ProcessQueryError {
+    match error {
+        ERROR_INVALID_PARAMETER => ProcessQueryError::Gone,
+        ERROR_ACCESS_DENIED => ProcessQueryError::Inaccessible(format!(
+            "Could not query process {pid} (Windows error {error})."
+        )),
+        _ => ProcessQueryError::Fatal(format!(
+            "Could not query process {pid} (Windows error {error})."
+        )),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn process_details(pid: u32) -> Result<(PathBuf, u64), ProcessQueryError> {
     let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if raw.is_null() {
-        let error = unsafe { GetLastError() };
-        if error == ERROR_INVALID_PARAMETER {
-            return Ok(None);
-        }
-        return Err(format!(
-            "Could not query process {pid} (Windows error {error})."
-        ));
+        return Err(classify_open_failure(pid, unsafe { GetLastError() }));
     }
     let handle = Handle(raw);
-    let started = creation_time(handle.0)?;
+    // The handle was granted, so a timing failure is unexpected, not a
+    // candidate-specific access problem.
+    let started = creation_time(handle.0).map_err(ProcessQueryError::Fatal)?;
     let mut buffer = vec![0u16; 32_768];
     let mut size = buffer.len() as u32;
     let ok = unsafe { QueryFullProcessImageNameW(handle.0, 0, buffer.as_mut_ptr(), &mut size) };
     if ok == 0 {
-        return Err(format!(
-            "Could not read the executable path for process {pid} (Windows error {}).",
-            unsafe { GetLastError() }
-        ));
+        let error = unsafe { GetLastError() };
+        let message = format!(
+            "Could not read the executable path for process {pid} (Windows error {error})."
+        );
+        return Err(if error == ERROR_ACCESS_DENIED {
+            ProcessQueryError::Inaccessible(message)
+        } else {
+            ProcessQueryError::Fatal(message)
+        });
     }
     buffer.truncate(size as usize);
-    Ok(Some((
-        PathBuf::from(String::from_utf16_lossy(&buffer)),
-        started,
-    )))
+    Ok((PathBuf::from(String::from_utf16_lossy(&buffer)), started))
 }
 
 pub fn process_matches(identity: ProcessIdentity, path: &Path) -> Result<bool, String> {
     #[cfg(target_os = "windows")]
     {
-        let Some((actual, started)) = process_details(identity.pid)? else {
-            return Ok(false);
+        // An identified process still reports genuine access failures: a
+        // failed query must never look like "no match". Only a vanished
+        // process reads as a non-match.
+        let (actual, started) = match process_details(identity.pid) {
+            Ok(details) => details,
+            Err(ProcessQueryError::Gone) => return Ok(false),
+            Err(error) => return Err(error.to_string()),
         };
         Ok(started == identity.creation_time && resolved_path_key(&actual) == path_key(path))
     }
@@ -462,6 +515,47 @@ pub fn process_matches(identity: ProcessIdentity, path: &Path) -> Result<bool, S
         let _ = (identity, path);
         Ok(false)
     }
+}
+
+/// Scans one snapshot for a process whose executable path matches any key
+/// selected for its filename. Per-candidate query failures are skipped so one
+/// inaccessible name-collision cannot abort the search before the real
+/// process is reached; genuine failures still propagate. Returns the matched
+/// key index together with the process identity.
+#[cfg(target_os = "windows")]
+fn find_matching_process<'a>(
+    scan: &mut impl ProcessScan,
+    select_keys: impl Fn(&str) -> Option<&'a [(usize, String)]>,
+    mut details: impl FnMut(u32) -> Result<(PathBuf, u64), ProcessQueryError>,
+) -> Result<Option<(usize, ProcessIdentity)>, String> {
+    let mut found = None;
+    walk_processes(scan, |entry| {
+        let name = process_name(entry).to_lowercase();
+        let Some(keys) = select_keys(&name) else {
+            return Ok(true);
+        };
+        let pid = entry.th32ProcessID;
+        let (actual, started) = match details(pid) {
+            Ok(details) => details,
+            // A vanished or protected name-collision cannot be verified as
+            // the target; skip it instead of aborting the whole search.
+            Err(error) if error.skip_in_discovery() => return Ok(true),
+            Err(error) => return Err(error.to_string()),
+        };
+        let actual_key = resolved_path_key(&actual);
+        if let Some((index, _)) = keys.iter().find(|(_, key)| key == &actual_key) {
+            found = Some((
+                *index,
+                ProcessIdentity {
+                    pid,
+                    creation_time: started,
+                },
+            ));
+            return Ok(false);
+        }
+        Ok(true)
+    })?;
+    Ok(found)
 }
 
 /// Finds a process by canonical executable path, using the filename only as a fast prefilter.
@@ -475,26 +569,14 @@ pub fn find_process_by_path(path: &Path) -> Result<Option<ProcessIdentity>, Stri
             return Ok(None);
         };
         let target_name = target_name.to_lowercase();
-        let mut found = None;
-
-        with_processes(|entry| {
-            if process_name(entry).to_lowercase() != target_name {
-                return Ok(true);
-            }
-            let pid = entry.th32ProcessID;
-            let Some((actual, started)) = process_details(pid)? else {
-                return Ok(true);
-            };
-            if resolved_path_key(&actual) == target_key {
-                found = Some(ProcessIdentity {
-                    pid,
-                    creation_time: started,
-                });
-                return Ok(false);
-            }
-            Ok(true)
-        })?;
-        Ok(found)
+        let single = [(0usize, target_key)];
+        let mut scan = ToolHelpScan::open()?;
+        let matched = find_matching_process(
+            &mut scan,
+            |name| (name == target_name.as_str()).then_some(&single[..]),
+            process_details,
+        )?;
+        Ok(matched.map(|(_, identity)| identity))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -529,30 +611,12 @@ pub fn find_process_among_paths(
             return Ok(None);
         }
 
-        let mut found = None;
-        with_processes(|entry| {
-            let name = process_name(entry).to_lowercase();
-            let Some(candidates) = by_name.get(&name) else {
-                return Ok(true);
-            };
-            let pid = entry.th32ProcessID;
-            let Some((actual, started)) = process_details(pid)? else {
-                return Ok(true);
-            };
-            let actual_key = resolved_path_key(&actual);
-            if let Some((index, _)) = candidates.iter().find(|(_, key)| key == &actual_key) {
-                found = Some((
-                    *index,
-                    ProcessIdentity {
-                        pid,
-                        creation_time: started,
-                    },
-                ));
-                return Ok(false);
-            }
-            Ok(true)
-        })?;
-        Ok(found)
+        let mut scan = ToolHelpScan::open()?;
+        find_matching_process(
+            &mut scan,
+            |name| by_name.get(name).map(|candidates| candidates.as_slice()),
+            process_details,
+        )
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -906,9 +970,20 @@ mod enumeration_tests {
 
     #[derive(Clone)]
     enum ScanStep {
-        Entry(u32),
+        Entry { pid: u32, exe: &'static str },
         End,
         Fail(String),
+    }
+
+    impl ScanStep {
+        /// An entry whose executable name does not matter to the test.
+        fn entry(pid: u32) -> Self {
+            Self::Entry { pid, exe: "" }
+        }
+
+        fn named(pid: u32, exe: &'static str) -> Self {
+            Self::Entry { pid, exe }
+        }
     }
 
     struct FakeScan {
@@ -931,8 +1006,15 @@ mod enumeration_tests {
             let step = self.steps.get(self.index).cloned();
             self.index += 1;
             match step {
-                Some(ScanStep::Entry(pid)) => {
+                Some(ScanStep::Entry { pid, exe }) => {
                     entry.th32ProcessID = pid;
+                    // The entry is reused across steps: write the name and a
+                    // NUL; anything past the terminator is ignored.
+                    let mut wide: Vec<u16> = exe.encode_utf16().collect();
+                    wide.push(0);
+                    for (slot, code) in entry.szExeFile.iter_mut().zip(wide) {
+                        *slot = code;
+                    }
                     Ok(true)
                 }
                 Some(ScanStep::End) => Ok(false),
@@ -976,7 +1058,7 @@ mod enumeration_tests {
     #[test]
     fn a_mid_scan_failure_is_an_error_instead_of_a_partial_success() {
         let mut scan = FakeScan::new(vec![
-            ScanStep::Entry(11),
+            ScanStep::entry(11),
             ScanStep::Fail(
                 "Could not enumerate processes with Process32NextW (Windows error 5).".into(),
             ),
@@ -992,7 +1074,7 @@ mod enumeration_tests {
 
     #[test]
     fn a_clean_end_after_visiting_entries_completes_normally() {
-        let mut scan = FakeScan::new(vec![ScanStep::Entry(3), ScanStep::Entry(4), ScanStep::End]);
+        let mut scan = FakeScan::new(vec![ScanStep::entry(3), ScanStep::entry(4), ScanStep::End]);
         let mut seen = Vec::new();
         walk_processes(&mut scan, |entry| {
             seen.push(entry.th32ProcessID);
@@ -1014,9 +1096,9 @@ mod enumeration_tests {
     #[test]
     fn the_visitor_can_stop_the_scan_early() {
         let mut scan = FakeScan::new(vec![
-            ScanStep::Entry(1),
-            ScanStep::Entry(2),
-            ScanStep::Entry(3),
+            ScanStep::entry(1),
+            ScanStep::entry(2),
+            ScanStep::entry(3),
         ]);
         let mut seen = Vec::new();
         walk_processes(&mut scan, |entry| {
@@ -1037,5 +1119,124 @@ mod enumeration_tests {
         })
         .expect("a live ToolHelp scan must distinguish the end of the list from a failure");
         assert!(seen > 0, "the process list must not appear empty on Windows");
+    }
+
+    #[test]
+    fn open_process_failures_classify_by_error_code() {
+        assert_eq!(
+            classify_open_failure(4242, ERROR_INVALID_PARAMETER),
+            ProcessQueryError::Gone
+        );
+        let denied = classify_open_failure(4242, ERROR_ACCESS_DENIED);
+        assert!(matches!(denied, ProcessQueryError::Inaccessible(_)));
+        assert!(denied.to_string().contains("4242"), "{denied}");
+        assert!(denied.to_string().contains("Windows error 5"), "{denied}");
+        let other = classify_open_failure(4242, 14);
+        assert!(matches!(other, ProcessQueryError::Fatal(_)));
+    }
+
+    #[test]
+    fn only_cannot_verify_failures_are_skipped_during_discovery() {
+        assert!(ProcessQueryError::Gone.skip_in_discovery());
+        assert!(ProcessQueryError::Inaccessible("denied".into()).skip_in_discovery());
+        assert!(!ProcessQueryError::Fatal("boom".into()).skip_in_discovery());
+    }
+
+    /// Regression: a protected process sharing the game's filename must not
+    /// abort the search before the real game process is reached.
+    #[test]
+    fn inaccessible_and_vanished_candidates_do_not_abort_the_path_search() {
+        let keys = [(0usize, "c:\\games\\real-game.exe".to_string())];
+        let mut scan = FakeScan::new(vec![
+            ScanStep::named(111, "real-game.exe"),
+            ScanStep::named(222, "real-game.exe"),
+            ScanStep::named(333, "real-game.exe"),
+        ]);
+        let details = |pid: u32| -> Result<(PathBuf, u64), ProcessQueryError> {
+            match pid {
+                111 => Err(ProcessQueryError::Inaccessible(
+                    "Could not query process 111 (Windows error 5).".into(),
+                )),
+                222 => Err(ProcessQueryError::Gone),
+                _ => Ok((PathBuf::from(r"C:\Games\Real-Game.exe"), 99)),
+            }
+        };
+        let matched = find_matching_process(
+            &mut scan,
+            |name| (name == "real-game.exe").then_some(&keys[..]),
+            details,
+        )
+        .expect("candidates that cannot be verified must not abort the search");
+        let (index, identity) = matched.expect("the last candidate should match");
+        assert_eq!(index, 0);
+        assert_eq!(identity.pid, 333);
+        assert_eq!(identity.creation_time, 99);
+    }
+
+    #[test]
+    fn a_fatal_query_failure_still_aborts_the_search() {
+        let keys = [(0usize, "c:\\games\\game.exe".to_string())];
+        let mut scan = FakeScan::new(vec![ScanStep::named(111, "game.exe")]);
+        let error = find_matching_process(
+            &mut scan,
+            |name| (name == "game.exe").then_some(&keys[..]),
+            |_| -> Result<(PathBuf, u64), ProcessQueryError> {
+                Err(ProcessQueryError::Fatal("system failure".into()))
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("system failure"), "{error}");
+    }
+
+    #[test]
+    fn the_matched_key_index_is_reported_for_multi_path_searches() {
+        let keys = [
+            (3usize, "c:\\games\\a.exe".to_string()),
+            (7usize, "c:\\games\\b.exe".to_string()),
+        ];
+        let mut scan = FakeScan::new(vec![ScanStep::named(55, "b.exe")]);
+        let matched = find_matching_process(
+            &mut scan,
+            |name| (name == "a.exe" || name == "b.exe").then_some(&keys[..]),
+            |_| -> Result<(PathBuf, u64), ProcessQueryError> {
+                Ok((PathBuf::from(r"C:\Games\B.exe"), 5))
+            },
+        )
+        .unwrap()
+        .expect("the candidate should match its library index");
+        assert_eq!(matched.0, 7);
+        assert_eq!(matched.1.pid, 55);
+        assert_eq!(matched.1.creation_time, 5);
+    }
+
+    /// Discovery may skip failures, but identified-process operations keep
+    /// reporting them: full-path and creation-time checks stay strict.
+    #[test]
+    fn identified_process_operations_keep_strict_matching_semantics() {
+        let exe = std::env::current_exe().unwrap();
+        let identity = identify_process(std::process::id()).unwrap().unwrap();
+        assert!(
+            process_matches(identity, &exe).expect("our own process must be queryable"),
+            "a live process must still match its own executable path"
+        );
+
+        let wrong_time = ProcessIdentity {
+            pid: std::process::id(),
+            creation_time: 1,
+        };
+        assert!(
+            !process_matches(wrong_time, &exe).unwrap(),
+            "a wrong creation time must still fail the match"
+        );
+
+        let gone = ProcessIdentity {
+            pid: u32::MAX,
+            creation_time: 0,
+        };
+        assert!(
+            !process_matches(gone, &exe).unwrap(),
+            "a vanished process reads as no-match, not an error"
+        );
+        assert_eq!(process_details(u32::MAX).unwrap_err(), ProcessQueryError::Gone);
     }
 }
