@@ -38,8 +38,12 @@ let appData = {
 
 const IDLE_SESSION = { running: false, game_id: null, game_name: null, elapsed_seconds: 0 };
 let activeSession = { ...IDLE_SESSION };
-// When the running session ended; drives the badge's one-minute linger.
+// When the running session ended; drives the badge's one-minute pause.
+// Set once at the first idle after a run and never reset by late or
+// repeated payloads — only a new session start clears it.
 let sessionEndedAt = null;
+// Playtime frozen at the moment the session ended: the paused badge.
+let sessionFrozenElapsed = 0;
 let overlayStatus = { rtss_running: false, owned_running: false };
 let osdOn = true;
 const inFlightActions = new Set();
@@ -83,7 +87,16 @@ let islandCancel = null;
 // downstream reads `activeSession.running` on every tick.
 function keepSession(next) {
   if (next && typeof next === "object") {
-    if (activeSession.running && !next.running) sessionEndedAt = Date.now();
+    // A different game appearing is a new session: drop any paused badge.
+    if (next.running && next.game_id !== activeSession.game_id) {
+      sessionEndedAt = null;
+    }
+    // Pause exactly once, on the first idle of the run: later flips (stale
+    // refreshes racing the exit event) must not restart the one-minute clock.
+    if (activeSession.running && !next.running && sessionEndedAt === null) {
+      sessionEndedAt = Date.now();
+      sessionFrozenElapsed = activeSession.elapsed_seconds;
+    }
     activeSession = next;
   }
   return activeSession;
@@ -327,17 +340,22 @@ function updateStatusStrip() {
     });
   }
 
-  const timerText = activeSession.running
-    ? formatTimerHMS(activeSession.elapsed_seconds)
-    : "Idle";
+  // Paused sessions show the frozen final playtime — never a live count
+  // and never a permanent "Idle" chip.
+  const paused = sessionEndedAt !== null;
+  const timerText = paused
+    ? formatTimerHMS(sessionFrozenElapsed)
+    : activeSession.running
+      ? formatTimerHMS(activeSession.elapsed_seconds)
+      : "Idle";
   if (timerText !== lastSessionTimer) {
     lastSessionTimer = timerText;
     sessionTimerEl.textContent = timerText;
   }
-  sessionTimerEl.classList.toggle("active", activeSession.running);
-  sessionTimerEl.classList.toggle("idle", !activeSession.running);
-  // The badge is gone one minute after the game exits — never a permanent
-  // "Idle" chip.
+  const sessionOver = paused || !activeSession.running;
+  sessionTimerEl.classList.toggle("active", !sessionOver);
+  sessionTimerEl.classList.toggle("idle", sessionOver);
+  // The badge vanishes one minute after the pause began.
   sessionTimerEl.classList.toggle(
     "hidden",
     !sessionBadgeVisible(activeSession.running, sessionEndedAt, Date.now()),
@@ -650,6 +668,7 @@ async function activateItem(el) {
 
       playCue("select");
       try {
+        sessionEndedAt = null;
         keepSession(await invoke("launch_game", { gameId: clickedId }));
         stopStatusClock();
         barOpenGeneration += 1;
@@ -692,6 +711,8 @@ async function activateItem(el) {
 
       if (stateObj.mode === "kill") {
         try {
+          // Force Kill ends the run too: restart the one-minute pause.
+          sessionEndedAt = null;
           keepSession(await invoke("force_kill_game"));
         } catch (err) {
           reportError(err);
@@ -699,6 +720,7 @@ async function activateItem(el) {
         await refreshAll();
       } else if (stateObj.mode === "switch") {
         try {
+          sessionEndedAt = null;
           keepSession(await invoke("switch_game", { gameId: stateObj.targetGameId }));
           stopStatusClock();
           barOpenGeneration += 1;

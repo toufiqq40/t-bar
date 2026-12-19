@@ -36,6 +36,18 @@ test("the session badge shows only while a game runs or during its minute of gra
     "grace expired",
   );
   assert.equal(sessionBadgeVisible(false, null, 9_999_999), false, "never ran");
+  // A stale "running" payload arriving after the exit must not stretch the
+  // one-minute pause: the ended timestamp alone rules.
+  assert.equal(
+    sessionBadgeVisible(true, 1_000_000, 1_000_000 + SESSION_BADGE_GRACE_MS - 1),
+    true,
+    "running payload inside the pause",
+  );
+  assert.equal(
+    sessionBadgeVisible(true, 1_000_000, 1_000_000 + SESSION_BADGE_GRACE_MS),
+    false,
+    "running payload cannot extend the pause",
+  );
 });
 
 test("unchanged playtime survives opening and saving the edit modal exactly", () => {
