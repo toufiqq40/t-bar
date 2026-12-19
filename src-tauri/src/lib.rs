@@ -1,5 +1,7 @@
 #[cfg(target_os = "windows")]
 mod gamepad;
+#[cfg(target_os = "windows")]
+mod native_window;
 mod launch_plan;
 mod overlay;
 mod process_mgr;
@@ -15,7 +17,7 @@ use state::{generate_id, set_auto_start, AppState, GameEntry, LauncherData, Sett
 use std::path::Path;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Listener, Manager, PhysicalPosition, PhysicalSize, WindowEvent};
+use tauri::{AppHandle, Emitter, Listener, Manager, PhysicalPosition, PhysicalSize};
 
 fn emit_error(app: &AppHandle, message: impl Into<String>) {
     let _ = app.emit("app-error", message.into());
@@ -422,18 +424,14 @@ fn hide_bar(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn hide_main_window(app: AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.hide();
-    }
+fn hide_main_window(_app: AppHandle) {
+    #[cfg(target_os = "windows")]
+    native_window::hide();
 }
 
-fn open_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
-    }
+fn open_main_window(_app: &AppHandle) {
+    #[cfg(target_os = "windows")]
+    native_window::show();
 }
 
 fn position_compact_bar(
@@ -726,17 +724,11 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            if let Some(main_win) = app.get_webview_window("main") {
-                let win_clone = main_win.clone();
-                main_win.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        let _ = win_clone.hide();
-                    }
-                });
+            #[cfg(target_os = "windows")]
+            {
+                native_window::create(app.handle().clone()).map_err(std::io::Error::other)?;
                 if !start_minimized {
-                    let _ = main_win.show();
-                    let _ = main_win.set_focus();
+                    native_window::show();
                 }
             }
 
