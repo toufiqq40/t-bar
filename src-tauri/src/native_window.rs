@@ -73,7 +73,10 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_LBUTTONUP => {
-            if !handle_kill_click(hwnd, lparam) {
+            if !handle_header_click(hwnd, lparam)
+                && !handle_kill_click(hwnd, lparam)
+                && !handle_edit_click(hwnd, lparam)
+            {
                 launch_tile(hwnd, lparam);
             }
             0
@@ -86,6 +89,7 @@ unsafe extern "system" fn window_proc(
 /// Create the launcher HWND on the Tauri setup thread. No WebView fallback is
 /// allowed if native window registration or creation fails.
 pub fn create(app: AppHandle) -> Result<(), String> {
+    crate::native_forms::register()?;
     let (event_tx, event_rx) = mpsc::channel();
     app.state::<AppState>()
         .ui_listeners
@@ -178,6 +182,14 @@ pub fn hide() {
     }
 }
 
+pub fn hwnd() -> HWND {
+    LAUNCHER.load(Ordering::Acquire) as HWND
+}
+
+pub fn app_handle() -> Option<AppHandle> {
+    APP.get().cloned()
+}
+
 pub fn is_focused() -> bool {
     let hwnd = LAUNCHER.load(Ordering::Acquire) as HWND;
     !hwnd.is_null() && unsafe { GetForegroundWindow() == hwnd }
@@ -254,6 +266,8 @@ unsafe fn paint(hwnd: HWND) {
     SetBkMode(hdc, TRANSPARENT as i32);
     SetTextColor(hdc, 0x00F1F5F9);
     draw_text(hdc, 32, 28, "T-BAR");
+    draw_text(hdc, (client.right - 182).max(32), 28, "+ Add Game");
+    draw_text(hdc, (client.right - 92).max(32), 28, "Settings");
     draw_text(hdc, 32, 62, "Your games");
     draw_status(hdc, &client);
 
@@ -265,7 +279,7 @@ unsafe fn paint(hwnd: HWND) {
             .and_then(|session| session.game_id)
     });
     if games.is_empty() {
-        draw_text(hdc, 32, 124, "No games yet. Add-game editing is coming in the next native UI milestone.");
+        draw_text(hdc, 32, 124, "No games yet. Use + Add Game above to add your first title.");
     } else {
         let columns = (((client.right - client.left - TILE_LEFT * 2 + TILE_GAP)
             / (TILE_WIDTH + TILE_GAP))
@@ -312,6 +326,8 @@ unsafe fn paint(hwnd: HWND) {
                 SetTextColor(hdc, 0x0094A3B8);
                 draw_text(hdc, left + 54, top + 92, "Missing executable");
             }
+            SetTextColor(hdc, 0x00FFE500);
+            draw_text(hdc, left + TILE_WIDTH - 48, top + 92, "Edit");
         }
     }
     EndPaint(hwnd, &paint);
@@ -399,6 +415,51 @@ fn format_playtime(seconds: u64) -> String {
     } else {
         format!("{:.1}h", seconds as f64 / 3600.0)
     }
+}
+
+unsafe fn handle_header_click(hwnd: HWND, lparam: LPARAM) -> bool {
+    let x = (lparam as u32 & 0xffff) as u16 as i16 as i32;
+    let y = ((lparam as u32 >> 16) & 0xffff) as u16 as i16 as i32;
+    if !(16..52).contains(&y) {
+        return false;
+    }
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut client);
+    let Some(app) = APP.get().cloned() else { return false; };
+    if x >= client.right - 190 && x < client.right - 100 {
+        crate::native_forms::open_game(app, None);
+        true
+    } else if x >= client.right - 100 {
+        crate::native_forms::open_settings(app);
+        true
+    } else {
+        false
+    }
+}
+
+unsafe fn handle_edit_click(hwnd: HWND, lparam: LPARAM) -> bool {
+    let x = (lparam as u32 & 0xffff) as u16 as i16 as i32;
+    let y = ((lparam as u32 >> 16) & 0xffff) as u16 as i16 as i32;
+    if x < TILE_LEFT || y < TILE_TOP { return false; }
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut client);
+    let step_x = TILE_WIDTH + TILE_GAP;
+    let step_y = TILE_HEIGHT + TILE_GAP;
+    let col = (x - TILE_LEFT) / step_x;
+    let row = (y - TILE_TOP) / step_y;
+    if col >= GRID_COLUMNS || (x - TILE_LEFT) % step_x < TILE_WIDTH - 60
+        || (x - TILE_LEFT) % step_x >= TILE_WIDTH || (y - TILE_TOP) % step_y < 80
+        || (y - TILE_TOP) % step_y >= TILE_HEIGHT
+    {
+        return false;
+    }
+    let columns = (((client.right - TILE_LEFT * 2 + TILE_GAP) / step_x).clamp(1, GRID_COLUMNS)) as usize;
+    let index = row as usize * columns + col as usize;
+    let games = visible_games();
+    let Some(game) = games.get(index).cloned() else { return false; };
+    let Some(app) = APP.get().cloned() else { return false; };
+    crate::native_forms::open_game(app, Some(game));
+    true
 }
 
 unsafe fn launch_tile(hwnd: HWND, lparam: LPARAM) {
