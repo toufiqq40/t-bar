@@ -1,6 +1,5 @@
-//! Native Win32 launcher surface. This milestone provides the native game grid
-//! and launch interaction; subsequent milestones replace the GDI spike drawing
-//! with Direct2D/DirectWrite and add the edit/settings workflows.
+//! Native Win32 launcher surface with GDI drawing and cached native image tiles.
+//! Direct2D/DirectWrite parity and remaining overlay behavior are later work.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
@@ -90,6 +89,7 @@ unsafe extern "system" fn window_proc(
 /// allowed if native window registration or creation fails.
 pub fn create(app: AppHandle) -> Result<(), String> {
     crate::native_forms::register()?;
+    let _ = crate::native_images::initialize();
     let (event_tx, event_rx) = mpsc::channel();
     app.state::<AppState>()
         .ui_listeners
@@ -154,7 +154,7 @@ pub fn create(app: AppHandle) -> Result<(), String> {
                 }
                 let hwnd = LAUNCHER.load(Ordering::Acquire) as HWND;
                 if !hwnd.is_null() {
-                    unsafe { PostMessageW(hwnd, UI_EVENT_MESSAGE, 0, 0) };
+                    PostMessageW(hwnd, UI_EVENT_MESSAGE, 0, 0);
                 }
             }
         });
@@ -233,7 +233,7 @@ fn visible_games() -> Vec<GameEntry> {
     let Ok(data) = state.data.lock() else {
         return Vec::new();
     };
-    let mut games = data.games.clone();
+    let games = data.games.clone();
     drop(data);
     let running_id = app
         .state::<ProcessManager>()
@@ -307,15 +307,23 @@ unsafe fn paint(hwnd: HWND) {
                 }
                 DeleteObject(brush);
             }
-            SetTextColor(hdc, 0x0000E5FF);
-            let fallback = game
-                .name
-                .chars()
-                .next()
-                .unwrap_or('?')
-                .to_uppercase()
-                .to_string();
-            draw_text(hdc, left + 16, top + 40, &fallback);
+            let logo_rect = RECT {
+                left: left + 10,
+                top: top + 36,
+                right: left + 54,
+                bottom: top + 80,
+            };
+            if !crate::native_images::draw(hdc, &game.logo_path, &logo_rect) {
+                SetTextColor(hdc, 0x0000E5FF);
+                let fallback = game
+                    .name
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string();
+                draw_text(hdc, left + 16, top + 40, &fallback);
+            }
             SetTextColor(hdc, 0x00F1F5F9);
             draw_text(hdc, left + 54, top + 24, &game.name);
             SetTextColor(hdc, 0x00FFE500);
@@ -484,9 +492,6 @@ unsafe fn launch_tile(hwnd: HWND, lparam: LPARAM) {
     let columns = (((client_width - TILE_LEFT * 2 + TILE_GAP) / step_x).clamp(1, GRID_COLUMNS)) as usize;
     let index = row as usize * columns + col as usize;
     let Some(game) = games.get(index) else {
-        return;
-    };
-    let Some(app) = APP.get().cloned() else {
         return;
     };
     FOCUSED_GAME.store(index, Ordering::Relaxed);

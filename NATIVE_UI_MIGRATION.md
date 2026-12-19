@@ -22,11 +22,17 @@ save behavior, and the settings form writes through the existing backend
 command logic. Browse callbacks are generation-guarded so a delayed picker
 cannot write into a later modal.
 
-This remains a functional migration slice, not visual parity: GDI is currently
-used for drawing, WIC logo rendering and Direct2D/DirectWrite parity are still
-pending, and the overlay bar is not migrated. The existing `src/` frontend and
-tests remain the parity reference. Bar-specific Tauri WebView lookups have no
-corresponding window yet; bar/gameplay overlay behavior is not migrated.
+Milestone 4 adds native GDI+ decoding and aspect-fit rendering for cached game
+logos in the native tiles, with text initials retained as a fallback for empty,
+missing, or invalid images. The image cache is bounded and evicts least-recently
+used entries; metadata changes produce a new cache key. Tile image fitting has
+platform-independent unit tests.
+
+This remains a functional migration slice, not full visual parity: tile and
+form drawing still use GDI/GDI+, Direct2D/DirectWrite parity is pending, and the
+overlay bar is not migrated. The existing `src/` frontend and tests remain the
+parity reference. Bar-specific Tauri WebView lookups have no corresponding
+window yet; bar/gameplay overlay behavior is not migrated.
 
 ## Validation status
 
