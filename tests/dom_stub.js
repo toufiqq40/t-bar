@@ -225,6 +225,15 @@ export function installBarStub({ games, session, overlay = { rtss_running: true,
                 });
               }
               return false;
+            case "launch_game":
+              if (state.launchPending) {
+                // Holds a launch "in flight" so tests can exercise the
+                // per-action guard without racing the backend.
+                return new Promise((resolve) => {
+                  state.resolveLaunch = resolve;
+                });
+              }
+              return null;
             case "force_kill_game":
               state.session = { running: false, game_id: null, game_name: null, elapsed_seconds: 0 };
               return { ...state.session };
