@@ -117,42 +117,71 @@ impl ProcessManager {
         if game.clock.is_suspended() {
             return Ok(true);
         }
-        if windows_ops::suspend_process(game.identity)? {
-            game.clock.suspend_at(Instant::now());
-            Ok(true)
-        } else {
-            Ok(false)
+        // Write-ahead: journal the identity before freezing so a crash
+        // between the two still records the freeze for recovery.
+        let identity = game.identity;
+        journal_add(app, identity)?;
+        match windows_ops::suspend_process(identity) {
+            Ok(true) => {
+                game.clock.suspend_at(Instant::now());
+                Ok(true)
+            }
+            Ok(false) => {
+                journal_remove(app, identity);
+                Ok(false)
+            }
+            Err(e) => {
+                journal_remove(app, identity);
+                Err(e)
+            }
         }
     }
 
-    pub fn resume_if_suspended(&self) -> Result<bool, String> {
+    pub fn resume_if_suspended(&self, app: &AppHandle) -> Result<bool, String> {
         let _lifecycle = self.lifecycle.lock().map_err(|e| e.to_string())?;
         let mut current = self.current.lock().map_err(|e| e.to_string())?;
         let Some(game) = current.as_mut() else {
             return Ok(false);
         };
-        resume_game(game)
+        resume_game(app, game)
     }
+}
+
+fn journal_add(app: &AppHandle, identity: ProcessIdentity) -> Result<(), String> {
+    crate::suspend_journal::add(&app.state::<AppState>().data_path, identity)
+}
+
+/// Best-effort: a stale entry is harmless because recovery resumes it
+/// again (a resume of a running process is a no-op) or drops it once the
+/// process exits.
+fn journal_remove(app: &AppHandle, identity: ProcessIdentity) {
+    let _ = crate::suspend_journal::remove(&app.state::<AppState>().data_path, identity);
 }
 
 /// Returns Ok(false) if the game was not suspended or had already exited.
 /// On error, the clock remains suspended so a later call can retry the same process identity.
-fn resume_game(game: &mut RunningGame) -> Result<bool, String> {
-    resume_bootstrap(game)?;
+fn resume_game(app: &AppHandle, game: &mut RunningGame) -> Result<bool, String> {
+    resume_bootstrap(app, game)?;
     if game.exited || !game.clock.is_suspended() {
         return Ok(false);
     }
-    if windows_ops::resume_process(game.identity)? {
+    let identity = game.identity;
+    // A resume error propagates before the journal update, keeping the
+    // entry so a later call (or startup recovery) can retry it.
+    if windows_ops::resume_process(identity)? {
+        journal_remove(app, identity);
         game.clock.resume_at(Instant::now());
         Ok(true)
     } else {
+        // The process exited: nothing left to resume.
+        journal_remove(app, identity);
         Ok(false)
     }
 }
 
 /// If handoff happened while the overlay was open, both processes were paused.
 /// Keep each resume idempotent so a failure can be retried without extra resumes.
-fn resume_bootstrap(game: &mut RunningGame) -> Result<(), String> {
+fn resume_bootstrap(app: &AppHandle, game: &mut RunningGame) -> Result<(), String> {
     if game.bootstrap_suspended {
         if let Some(identity) = game.bootstrap_identity {
             if let Some(wait) = ProcessWaitHandle::open(identity)? {
@@ -160,6 +189,9 @@ fn resume_bootstrap(game: &mut RunningGame) -> Result<(), String> {
                     windows_ops::resume_process(identity)?;
                 }
             }
+            // Either the resume succeeded or the process is confirmed
+            // gone; error paths above keep the journal entry.
+            journal_remove(app, identity);
         }
         game.bootstrap_suspended = false;
     }
@@ -204,7 +236,19 @@ fn finalize_locked(app: &AppHandle, pm: &ProcessManager, session_id: u64) -> Res
         }
         // The target can be killed externally while the overlay is open.
         // Never leave its bootstrap paused after dropping this session.
-        resume_bootstrap(game)?;
+        resume_bootstrap(app, game)?;
+        // The session's game process is finished (exited or killed): drop
+        // its journal entry only once the process is confirmed gone. A
+        // still-living identity keeps its entry for a later recovery.
+        let identity = game.identity;
+        match ProcessWaitHandle::open(identity)? {
+            None => journal_remove(app, identity),
+            Some(wait) => {
+                if wait.wait(Duration::ZERO)? {
+                    journal_remove(app, identity);
+                }
+            }
+        }
         game.clock.finish_at(Instant::now());
         (game.game_id.clone(), game.clock.elapsed().as_secs())
     };
@@ -452,8 +496,21 @@ fn handoff_if_ready(
     };
     // Transfer an overlay pause too. Keep the bootstrap paused until close;
     // resume_bootstrap tracks its resume separately, including error retries.
-    if game.clock.is_suspended() && !windows_ops::suspend_process(identity)? {
-        return Ok(None);
+    if game.clock.is_suspended() {
+        // Write-ahead, same as the original suspend: journal the new
+        // target before freezing it.
+        journal_add(app, identity)?;
+        match windows_ops::suspend_process(identity) {
+            Ok(true) => {}
+            Ok(false) => {
+                journal_remove(app, identity);
+                return Ok(None);
+            }
+            Err(e) => {
+                journal_remove(app, identity);
+                return Err(e);
+            }
+        }
     }
     game.publish_handoff(identity, wait);
     // A pause/kill call can discover the target before the monitor does. Keep

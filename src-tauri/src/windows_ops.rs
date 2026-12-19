@@ -5,10 +5,10 @@ use std::process::{Command, Output};
 use std::thread;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProcessIdentity {
     pub pid: u32,
-    creation_time: u64,
+    pub creation_time: u64,
 }
 
 #[cfg(target_os = "windows")]
