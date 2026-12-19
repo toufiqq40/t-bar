@@ -154,7 +154,7 @@ pub fn create(app: AppHandle) -> Result<(), String> {
                 }
                 let hwnd = LAUNCHER.load(Ordering::Acquire) as HWND;
                 if !hwnd.is_null() {
-                    unsafe { PostMessageW(hwnd, UI_EVENT_MESSAGE, 0, 0) };
+                    PostMessageW(hwnd, UI_EVENT_MESSAGE, 0, 0);
                 }
             }
         });
@@ -233,7 +233,7 @@ fn visible_games() -> Vec<GameEntry> {
     let Ok(data) = state.data.lock() else {
         return Vec::new();
     };
-    let mut games = data.games.clone();
+    let games = data.games.clone();
     drop(data);
     let running_id = app
         .state::<ProcessManager>()
@@ -492,9 +492,6 @@ unsafe fn launch_tile(hwnd: HWND, lparam: LPARAM) {
     let columns = (((client_width - TILE_LEFT * 2 + TILE_GAP) / step_x).clamp(1, GRID_COLUMNS)) as usize;
     let index = row as usize * columns + col as usize;
     let Some(game) = games.get(index) else {
-        return;
-    };
-    let Some(app) = APP.get().cloned() else {
         return;
     };
     FOCUSED_GAME.store(index, Ordering::Relaxed);
