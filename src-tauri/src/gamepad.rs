@@ -189,10 +189,7 @@ pub fn spawn_gamepad_listener(app: AppHandle) {
                     || any_input
                     || last_focus_check.elapsed() >= Duration::from_millis(FOCUS_RECHECK_MS))
             {
-                main_focused = app
-                    .get_webview_window("main")
-                    .and_then(|w| w.is_focused().ok())
-                    .unwrap_or(false);
+                main_focused = crate::native_window::is_focused();
                 last_focus_check = Instant::now();
             }
 
@@ -222,7 +219,6 @@ pub fn spawn_gamepad_listener(app: AppHandle) {
             }
 
             if ui_active {
-                let target = if bar_open { "bar" } else { "main" };
                 let now = Instant::now();
 
                 // Each direction repeats independently instead of one shared timer.
@@ -240,8 +236,11 @@ pub fn spawn_gamepad_listener(app: AppHandle) {
                     next_repeat[dir] = now + Duration::from_millis(REPEAT_DELAY_MS);
                     if dir == DIR_LEFT || dir == DIR_RIGHT {
                         let delta = if dir == DIR_LEFT { -1 } else { 1 };
-                        let event = if bar_open { "bar-nav" } else { "main-nav" };
-                        let _ = app.emit_to(target, event, delta);
+                        if bar_open {
+                            let _ = app.emit_to("bar", "bar-nav", delta);
+                        } else {
+                            crate::native_window::gamepad_navigate(delta);
+                        }
                     } else {
                         let delta = if dir == DIR_UP { -1 } else { 1 };
                         let _ = app.emit_to("bar", "bar-nav-y", delta);
@@ -249,22 +248,18 @@ pub fn spawn_gamepad_listener(app: AppHandle) {
                 }
 
                 if any_a && !prev_a {
-                    let _ = app.emit_to(
-                        target,
-                        if bar_open {
-                            "bar-select"
-                        } else {
-                            "main-select"
-                        },
-                        (),
-                    );
+                    if bar_open {
+                        let _ = app.emit_to("bar", "bar-select", ());
+                    } else {
+                        crate::native_window::gamepad_select();
+                    }
                 }
                 if any_b && !prev_b {
-                    let _ = app.emit_to(
-                        target,
-                        if bar_open { "bar-close" } else { "main-close" },
-                        (),
-                    );
+                    if bar_open {
+                        let _ = app.emit_to("bar", "bar-close", ());
+                    } else {
+                        crate::native_window::hide();
+                    }
                 }
 
                 prev_dirs = dirs;

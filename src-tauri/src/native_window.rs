@@ -2,25 +2,33 @@
 //! and launch interaction; subsequent milestones replace the GDI spike drawing
 //! with Direct2D/DirectWrite and add the edit/settings workflows.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::OnceLock;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::thread;
+use std::time::Instant;
 use tauri::{AppHandle, Manager};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, SetBkMode,
-    SetTextColor, TextOutW, UpdateWindow, COLOR_WINDOW, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect, InvalidateRect,
+    SetBkMode, SetTextColor, TextOutW, UpdateWindow, PAINTSTRUCT, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetSystemMetrics, RegisterClassW,
-    SetForegroundWindow, ShowWindow, WNDCLASSW, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY,
-    WM_LBUTTONUP, WM_PAINT,
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetForegroundWindow, GetSystemMetrics,
+    IsWindowVisible, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow,
+    WNDCLASSW, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_PAINT, WM_TIMER,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 
 use crate::process_mgr::ProcessManager;
-use crate::state::{AppState, GameEntry};
+use crate::state::{AppState, GameEntry, UiEvent};
 
 const CLASS_NAME: [u16; 18] = [
     84, 66, 97, 114, 78, 97, 116, 105, 118, 101, 87, 105, 110, 100, 111, 119, 0, 0,
@@ -35,6 +43,11 @@ const GRID_COLUMNS: i32 = 4;
 
 static LAUNCHER: AtomicIsize = AtomicIsize::new(0);
 static APP: OnceLock<AppHandle> = OnceLock::new();
+static FOCUSED_GAME: AtomicUsize = AtomicUsize::new(0);
+static KILL_ARMED: AtomicBool = AtomicBool::new(false);
+static IN_FLIGHT_LAUNCHES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static LAST_ERROR: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+const UI_EVENT_MESSAGE: u32 = WM_APP + 0x31;
 
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
@@ -51,8 +64,18 @@ unsafe extern "system" fn window_proc(
             paint(hwnd);
             0
         }
+        WM_TIMER | UI_EVENT_MESSAGE => {
+            InvalidateRect(hwnd, std::ptr::null(), 1);
+            0
+        }
+        WM_KEYDOWN => {
+            navigate(hwnd, wparam as u32);
+            0
+        }
         WM_LBUTTONUP => {
-            launch_tile(hwnd, lparam);
+            if !handle_kill_click(hwnd, lparam) {
+                launch_tile(hwnd, lparam);
+            }
             0
         }
         WM_DESTROY => 0,
@@ -63,7 +86,13 @@ unsafe extern "system" fn window_proc(
 /// Create the launcher HWND on the Tauri setup thread. No WebView fallback is
 /// allowed if native window registration or creation fails.
 pub fn create(app: AppHandle) -> Result<(), String> {
-    let _ = APP.set(app);
+    let (event_tx, event_rx) = mpsc::channel();
+    app.state::<AppState>()
+        .ui_listeners
+        .lock()
+        .map_err(|e| e.to_string())?
+        .push(event_tx);
+    let _ = APP.set(app.clone());
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         if instance.is_null() {
@@ -77,7 +106,7 @@ pub fn create(app: AppHandle) -> Result<(), String> {
             hInstance: instance,
             hIcon: std::ptr::null_mut(),
             hCursor: std::ptr::null_mut(),
-            hbrBackground: (COLOR_WINDOW + 1) as _,
+            hbrBackground: CreateSolidBrush(0x00100A07),
             lpszMenuName: std::ptr::null(),
             lpszClassName: CLASS_NAME.as_ptr(),
         };
@@ -106,6 +135,25 @@ pub fn create(app: AppHandle) -> Result<(), String> {
             return Err("Could not create the native launcher window".into());
         }
         LAUNCHER.store(hwnd as isize, Ordering::Release);
+        SetTimer(hwnd, 1, 1000, None);
+        thread::spawn(move || {
+            while let Ok(event) = event_rx.recv() {
+                if let UiEvent::AppError(message) = event {
+                    if let Ok(mut last) = LAST_ERROR.get_or_init(|| Mutex::new(None)).lock() {
+                        let repeated = last.as_ref().is_some_and(|(previous, at)| {
+                            previous == &message && at.elapsed().as_secs() < 3
+                        });
+                        if !repeated {
+                            *last = Some((message, Instant::now()));
+                        }
+                    }
+                }
+                let hwnd = LAUNCHER.load(Ordering::Acquire) as HWND;
+                if !hwnd.is_null() {
+                    unsafe { PostMessageW(hwnd, UI_EVENT_MESSAGE, 0, 0) };
+                }
+            }
+        });
         Ok(())
     }
 }
@@ -130,6 +178,41 @@ pub fn hide() {
     }
 }
 
+pub fn is_focused() -> bool {
+    let hwnd = LAUNCHER.load(Ordering::Acquire) as HWND;
+    !hwnd.is_null() && unsafe { GetForegroundWindow() == hwnd }
+}
+
+pub fn is_visible() -> bool {
+    let hwnd = LAUNCHER.load(Ordering::Acquire) as HWND;
+    !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) != 0 }
+}
+
+pub fn gamepad_navigate(delta: i32) {
+    let games = visible_games();
+    if games.is_empty() {
+        return;
+    }
+    let current = FOCUSED_GAME.load(Ordering::Relaxed).min(games.len() - 1);
+    let next = (current as isize + delta as isize).rem_euclid(games.len() as isize) as usize;
+    FOCUSED_GAME.store(next, Ordering::Relaxed);
+    invalidate();
+}
+
+pub fn gamepad_select() {
+    let games = visible_games();
+    if let Some(game) = games.get(FOCUSED_GAME.load(Ordering::Relaxed)) {
+        launch_game_by_id(game.id.clone());
+    }
+}
+
+fn invalidate() {
+    let hwnd = LAUNCHER.load(Ordering::Acquire) as HWND;
+    if !hwnd.is_null() {
+        unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
+    }
+}
+
 fn visible_games() -> Vec<GameEntry> {
     let Some(app) = APP.get() else {
         return Vec::new();
@@ -139,14 +222,19 @@ fn visible_games() -> Vec<GameEntry> {
         return Vec::new();
     };
     let mut games = data.games.clone();
+    drop(data);
     let running_id = app
         .state::<ProcessManager>()
         .info()
         .ok()
         .and_then(|session| session.game_id);
+    sort_game_entries(games, running_id.as_deref())
+}
+
+fn sort_game_entries(mut games: Vec<GameEntry>, running_id: Option<&str>) -> Vec<GameEntry> {
     games.sort_by(|a, b| {
-        let a_running = running_id.as_deref() == Some(a.id.as_str());
-        let b_running = running_id.as_deref() == Some(b.id.as_str());
+        let a_running = running_id == Some(a.id.as_str());
+        let b_running = running_id == Some(b.id.as_str());
         b_running
             .cmp(&a_running)
             .then_with(|| b.last_played.cmp(&a.last_played))
@@ -164,11 +252,18 @@ unsafe fn paint(hwnd: HWND) {
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut client);
     SetBkMode(hdc, TRANSPARENT as i32);
-    SetTextColor(hdc, 0x00202020);
+    SetTextColor(hdc, 0x00F1F5F9);
     draw_text(hdc, 32, 28, "T-BAR");
     draw_text(hdc, 32, 62, "Your games");
+    draw_status(hdc, &client);
 
     let games = visible_games();
+    let running_id = APP.get().and_then(|app| {
+        app.state::<ProcessManager>()
+            .info()
+            .ok()
+            .and_then(|session| session.game_id)
+    });
     if games.is_empty() {
         draw_text(hdc, 32, 124, "No games yet. Add-game editing is coming in the next native UI milestone.");
     } else {
@@ -186,19 +281,111 @@ unsafe fn paint(hwnd: HWND) {
                 right: left + TILE_WIDTH,
                 bottom: top + TILE_HEIGHT,
             };
-            let brush = CreateSolidBrush(0x00F4F4F4);
+            let brush = CreateSolidBrush(0x00261812);
             if !brush.is_null() {
                 FillRect(hdc, &rect, brush);
+                if index == FOCUSED_GAME.load(Ordering::Relaxed) {
+                    let focus_brush = CreateSolidBrush(0x00FFE500);
+                    if !focus_brush.is_null() {
+                        FrameRect(hdc, &rect, focus_brush);
+                        DeleteObject(focus_brush);
+                    }
+                }
                 DeleteObject(brush);
             }
-            draw_text(hdc, left + 16, top + 24, &game.name);
-            draw_text(hdc, left + 16, top + 66, &format_playtime(game.playtime_seconds));
-            if game.exe_path.is_empty() {
-                draw_text(hdc, left + 16, top + 92, "Missing executable");
+            SetTextColor(hdc, 0x0000E5FF);
+            let fallback = game
+                .name
+                .chars()
+                .next()
+                .unwrap_or('?')
+                .to_uppercase()
+                .to_string();
+            draw_text(hdc, left + 16, top + 40, &fallback);
+            SetTextColor(hdc, 0x00F1F5F9);
+            draw_text(hdc, left + 54, top + 24, &game.name);
+            SetTextColor(hdc, 0x00FFE500);
+            draw_text(hdc, left + 54, top + 66, &format_playtime(game.playtime_seconds));
+            if running_id.as_deref() == Some(game.id.as_str()) {
+                draw_text(hdc, left + 54, top + 92, "RUNNING");
+            } else if game.exe_path.is_empty() {
+                SetTextColor(hdc, 0x0094A3B8);
+                draw_text(hdc, left + 54, top + 92, "Missing executable");
             }
         }
     }
     EndPaint(hwnd, &paint);
+}
+
+unsafe fn draw_status(hdc: windows_sys::Win32::Graphics::Gdi::HDC, client: &RECT) {
+    if let Some(app) = APP.get() {
+        if let Ok(session) = app.state::<ProcessManager>().info() {
+            if session.running {
+                SetTextColor(hdc, 0x00FFE500);
+                draw_text(
+                    hdc,
+                    32,
+                    88,
+                    &format!(
+                        "Running: {}  {}",
+                        session.game_name.as_deref().unwrap_or("Game"),
+                        format_elapsed(session.elapsed_seconds)
+                    ),
+                );
+                let kill_label = if KILL_ARMED.load(Ordering::Relaxed) {
+                    "Click again to Confirm Kill"
+                } else {
+                    "Force Kill"
+                };
+                draw_text(hdc, (client.right - 220).max(32), 62, kill_label);
+            } else {
+                SetTextColor(hdc, 0x0094A3B8);
+                draw_text(hdc, 32, 88, "Ready to launch");
+            }
+        }
+        let use_24h = app
+            .state::<AppState>()
+            .data
+            .lock()
+            .map(|data| data.settings.use_24h_clock)
+            .unwrap_or(false);
+        let mut local_time: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut local_time);
+        let hour = if use_24h {
+            local_time.wHour
+        } else {
+            match local_time.wHour % 12 {
+                0 => 12,
+                value => value,
+            }
+        };
+        let am_pm = if local_time.wHour < 12 { "AM" } else { "PM" };
+        let clock = if use_24h {
+            format!("{hour:02}:{:02}", local_time.wMinute)
+        } else {
+            format!("{hour}:{:02} {am_pm}", local_time.wMinute)
+        };
+        let date_time = format!(
+            "{:02}/{:02}/{:04}  {clock}",
+            local_time.wMonth, local_time.wDay, local_time.wYear
+        );
+        SetTextColor(hdc, 0x0094A3B8);
+        draw_text(hdc, 32, (client.bottom - 32).max(0), &date_time);
+    }
+    if let Some(last_error) = LAST_ERROR.get() {
+        if let Ok(last_error) = last_error.lock() {
+            if let Some((message, at)) = last_error.as_ref() {
+                if at.elapsed().as_secs() < 3 {
+                    SetTextColor(hdc, 0x000000FF);
+                    draw_text(hdc, 32, (client.bottom - 60).max(0), message);
+                }
+            }
+        }
+    }
+}
+
+fn format_elapsed(seconds: u64) -> String {
+    format!("{:02}:{:02}:{:02}", seconds / 3600, (seconds / 60) % 60, seconds % 60)
 }
 
 unsafe fn draw_text(hdc: windows_sys::Win32::Graphics::Gdi::HDC, x: i32, y: i32, value: &str) {
@@ -241,9 +428,140 @@ unsafe fn launch_tile(hwnd: HWND, lparam: LPARAM) {
     let Some(app) = APP.get().cloned() else {
         return;
     };
-    let id = game.id.clone();
-    std::thread::spawn(move || match crate::launch_game(app.clone(), id) {
-        Ok(_) => crate::hide_main_window(app),
-        Err(error) => crate::emit_error(&app, error),
+    FOCUSED_GAME.store(index, Ordering::Relaxed);
+    launch_game_by_id(game.id.clone());
+}
+
+fn launch_game_by_id(id: String) {
+    let Some(app) = APP.get().cloned() else {
+        return;
+    };
+    let flights = IN_FLIGHT_LAUNCHES.get_or_init(|| Mutex::new(HashSet::new()));
+    let Ok(mut active) = flights.lock() else {
+        return;
+    };
+    if !active.insert(id.clone()) {
+        return;
+    }
+    drop(active);
+    thread::spawn(move || {
+        let result = crate::launch_game(app.clone(), id.clone());
+        if let Err(error) = result {
+            crate::emit_error(&app, error);
+        } else {
+            crate::hide_main_window(app.clone());
+        }
+        if let Some(flights) = IN_FLIGHT_LAUNCHES.get() {
+            if let Ok(mut active) = flights.lock() {
+                active.remove(&id);
+            }
+        }
     });
+}
+
+fn navigate(hwnd: HWND, key: u32) {
+    if key as u16 == VK_ESCAPE {
+        hide();
+        return;
+    }
+    let games = visible_games();
+    if games.is_empty() {
+        return;
+    }
+    let mut selected = FOCUSED_GAME.load(Ordering::Relaxed).min(games.len() - 1);
+    let client_width = unsafe {
+        let mut client: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut client);
+        client.right - client.left
+    };
+    let columns = ((client_width - TILE_LEFT * 2 + TILE_GAP)
+        / (TILE_WIDTH + TILE_GAP))
+        .clamp(1, GRID_COLUMNS) as usize;
+    match key as u16 {
+        VK_LEFT => selected = (selected + games.len() - 1) % games.len(),
+        VK_RIGHT => selected = (selected + 1) % games.len(),
+        VK_UP => selected = (selected + games.len() - columns.min(games.len())) % games.len(),
+        VK_DOWN => selected = (selected + columns) % games.len(),
+        VK_RETURN | VK_SPACE => {
+            if let Some(game) = games.get(selected) {
+                launch_game_by_id(game.id.clone());
+            }
+            return;
+        }
+        _ => return,
+    }
+    FOCUSED_GAME.store(selected, Ordering::Relaxed);
+    unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
+}
+
+unsafe fn handle_kill_click(hwnd: HWND, lparam: LPARAM) -> bool {
+    let x = (lparam as u32 & 0xffff) as u16 as i16 as i32;
+    let y = ((lparam as u32 >> 16) & 0xffff) as u16 as i16 as i32;
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut client);
+    if x < client.right - 240 || y < 48 || y > 104 {
+        return false;
+    }
+    let running = APP.get().is_some_and(|app| {
+        app.state::<ProcessManager>()
+            .info()
+            .map(|session| session.running)
+            .unwrap_or(false)
+    });
+    if !running {
+        return false;
+    }
+    if !KILL_ARMED.swap(true, Ordering::AcqRel) {
+        InvalidateRect(hwnd, std::ptr::null(), 1);
+        return true;
+    }
+    KILL_ARMED.store(false, Ordering::Release);
+    if let Some(app) = APP.get().cloned() {
+        thread::spawn(move || {
+            if let Err(error) = crate::force_kill_game(app.clone()) {
+                crate::emit_error(&app, error);
+            }
+        });
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(id: &str, last_played: u64, playtime_seconds: u64) -> GameEntry {
+        GameEntry {
+            id: id.into(),
+            name: id.into(),
+            last_played,
+            playtime_seconds,
+            ..GameEntry::default()
+        }
+    }
+
+    #[test]
+    fn launcher_sorts_running_first_then_recent_then_playtime() {
+        let games = vec![
+            game("old", 1, 90_000),
+            game("recent", 30, 60),
+            game("running", 2, 120),
+            game("tie-low", 20, 300),
+            game("tie-high", 20, 600),
+        ];
+        let sorted = sort_game_entries(games, Some("running"));
+        let ids: Vec<_> = sorted.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["running", "recent", "tie-high", "tie-low", "old"]);
+    }
+
+    #[test]
+    fn native_playtime_uses_minutes_below_an_hour_and_decimal_hours_after() {
+        assert_eq!(format_playtime(3_599), "59 min");
+        assert_eq!(format_playtime(3_600), "1.0h");
+    }
+
+    #[test]
+    fn session_clock_formats_elapsed_hours_minutes_and_seconds() {
+        assert_eq!(format_elapsed(3_661), "01:01:01");
+    }
 }

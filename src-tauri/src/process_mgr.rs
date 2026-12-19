@@ -1,7 +1,7 @@
 use crate::launch_plan::LaunchPlan;
 use crate::overlay::OverlayManager;
 use crate::session_clock::{HandoffTimer, SessionClock};
-use crate::state::{unix_now, AppState, Settings};
+use crate::state::{unix_now, AppState, Settings, UiEvent};
 use crate::windows_ops::{self, ProcessIdentity, ProcessWaitHandle};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -203,7 +203,8 @@ fn emit_error(app: &AppHandle, message: impl Into<String>) {
     // Also log: the bar window may be closed when an error fires, and a
     // silent app-error made failures like a stuck session invisible.
     eprintln!("{message}");
-    let _ = app.emit("app-error", message);
+    let _ = app.emit("app-error", message.clone());
+    app.state::<AppState>().notify_ui(UiEvent::AppError(message));
 }
 
 fn data_snapshot(app: &AppHandle) -> Result<crate::state::LauncherData, String> {
@@ -338,7 +339,9 @@ fn complete_finalization(
         return Ok(false);
     }
     let _ = app.emit("game-state-changed", ActiveSessionInfo::idle());
+    app.state::<AppState>().notify_ui(UiEvent::GameStateChanged);
     let _ = app.emit("library-updated", ());
+    app.state::<AppState>().notify_ui(UiEvent::LibraryUpdated);
     schedule_overlay_cleanup(app);
     Ok(true)
 }
@@ -462,6 +465,7 @@ fn launch_game_locked(
 
     ensure_overlay_tools(app, &settings);
     let _ = app.emit("game-state-changed", info.clone());
+    app.state::<AppState>().notify_ui(UiEvent::GameStateChanged);
 
     let app_clone = app.clone();
     thread::spawn(move || {
@@ -537,6 +541,7 @@ fn handoff_if_ready(
     };
     drop(current);
     let _ = app.emit("game-state-changed", pm.info()?);
+    app.state::<AppState>().notify_ui(UiEvent::GameStateChanged);
     Ok(result)
 }
 
@@ -924,6 +929,7 @@ pub fn detect_and_attach_running_game(app: &AppHandle) -> Result<(), String> {
     });
     ensure_overlay_tools(app, &data.settings);
     let _ = app.emit("game-state-changed", info);
+    app.state::<AppState>().notify_ui(UiEvent::GameStateChanged);
 
     let app_clone = app.clone();
     // Same recovery as the handoff monitor: a failed wait re-establishes
