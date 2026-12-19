@@ -41,7 +41,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Rust tests
+        shell: bash
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml 2>&1 | tee rust-test-output.log
+      - name: Annotate Rust test failures
+        if: failure()
+        shell: bash
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            if (fs.existsSync("rust-test-output.log")) {
+              const output = fs.readFileSync("rust-test-output.log", "utf8").slice(-14000);
+              const escaped = output.replace(/%/g, "%25").replace(/\\r/g, "%0D").replace(/\\n/g, "%0A");
+              console.log("::error title=Rust test output::" + escaped);
+            }
+          '
       - name: Build native launcher for smoke test
         run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml
       - name: Verify headless startup, single-instance show, WebView absence, and working set
