@@ -954,6 +954,11 @@ mod enumeration_tests {
     }
 
     #[test]
+    fn canary_enumeration_module_is_active() {
+        panic!("canary: enumeration_tests compiled and ran");
+    }
+
+    #[test]
     fn only_no_more_files_counts_as_a_clean_end_of_enumeration() {
         assert_eq!(
             check_enumeration_end(ERROR_NO_MORE_FILES, "Process32FirstW"),
