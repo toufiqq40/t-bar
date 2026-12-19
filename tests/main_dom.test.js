@@ -166,6 +166,76 @@ test("canceling during icon extraction cannot save values from a different modal
   assert.equal(app.get("saveGameBtn").disabled, false);
 });
 
+// A native file dialog can outlive the modal that opened it. Completing it
+// after cancel + reopen must not write into the newly opened form.
+test("a Browse Executable dialog left open cannot write into a reopened modal", async () => {
+  const app = await boot();
+  let resolvePicker;
+  app.state.selection = new Promise((resolve) => { resolvePicker = resolve; });
+
+  app.get("addGameBtn").handlers.click();
+  const browse = app.get("browseExeBtn").handlers.click();
+  app.get("cancelModalBtn").handlers.click();
+  app.edit();
+
+  resolvePicker("C:/stale.exe");
+  await browse;
+
+  assert.equal(app.get("gameExe").value, "C:/old.exe");
+  assert.equal(app.get("gameName").value, "Game");
+  assert.equal(app.get("gameLogo").value, "C:/icon.png");
+});
+
+// The executable picker awaits icon extraction after the dialog closes, so
+// that second yield needs its own generation check.
+test("icon extraction finishing after a modal switch cannot overwrite the new form", async () => {
+  const app = await boot();
+  let resolvePicker;
+  let resolveIcon;
+  app.state.selection = new Promise((resolve) => { resolvePicker = resolve; });
+  app.state.extractIcon = () => new Promise((resolve) => { resolveIcon = resolve; });
+
+  app.get("addGameBtn").handlers.click();
+  const browse = app.get("browseExeBtn").handlers.click();
+
+  resolvePicker("C:/game.exe");
+  for (let i = 0; i < 50 && !resolveIcon; i += 1) await nextFrames(0);
+  assert.ok(resolveIcon, "icon extraction should have started");
+
+  app.get("cancelModalBtn").handlers.click();
+  app.edit();
+  resolveIcon("C:/stale-icon.png");
+  await browse;
+
+  assert.equal(app.get("gameLogo").value, "C:/icon.png");
+});
+
+test("a Browse Logo dialog left open cannot write into a reopened modal", async () => {
+  const app = await boot();
+  let resolvePicker;
+  app.state.selection = new Promise((resolve) => { resolvePicker = resolve; });
+
+  app.get("addGameBtn").handlers.click();
+  const browse = app.get("browseLogoBtn").handlers.click();
+  app.get("cancelModalBtn").handlers.click();
+  app.edit();
+
+  resolvePicker("C:/stale-logo.png");
+  await browse;
+
+  assert.equal(app.get("gameLogo").value, "C:/icon.png");
+});
+
+// The generation guard must only reject stale dialogs, not the normal flow.
+test("browse executable fills the empty form and extracts its icon", async () => {
+  const app = await boot();
+  app.get("addGameBtn").handlers.click();
+  await app.get("browseExeBtn").handlers.click();
+  assert.equal(app.get("gameExe").value, "C:/tools/RTSS.exe");
+  assert.equal(app.get("gameName").value, "RTSS");
+  assert.equal(app.get("gameLogo").value, "C:/new-icon.png");
+});
+
 // The dialog plugin's confirm returns a Promise, and a Promise is always
 // truthy — the un-awaited call deleted the game even on Cancel.
 test("canceling the remove dialog keeps the game (async confirm)", async () => {
