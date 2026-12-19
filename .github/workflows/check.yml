@@ -42,3 +42,57 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Build native launcher for smoke test
+        run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml
+      - name: Verify headless startup, single-instance show, WebView absence, and working set
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $PWD 'src-tauri/target/release/ps5-launcher.exe'
+          if (-not (Test-Path $exe)) { throw "Expected native app executable at $exe" }
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class NativeUiSmoke {
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+            [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr wparam, IntPtr lparam);
+          }
+          '@
+          $app = $null
+          try {
+            # First instance is tray-only: it creates the hidden native HWND but
+            # must not initialize WebView2.
+            $app = Start-Process -FilePath $exe -ArgumentList '--minimized' -PassThru -WindowStyle Hidden
+            Start-Sleep -Seconds 5
+            $app.Refresh()
+            if ($app.HasExited) { throw "T-BAR exited during tray-only startup (exit $($app.ExitCode))" }
+            $trayMb = (Get-Process -Id $app.Id).WorkingSet64 / 1MB
+            Write-Host ("Tray-only working set: {0:N1} MB" -f $trayMb)
+            if ($trayMb -gt 30) { throw "Tray-only working set exceeded 30 MB: $trayMb MB" }
+            if (Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue) { throw 'WebView2 process found after tray-only startup' }
+
+            # A second launch must reach the first instance and show its native HWND.
+            $second = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden
+            try { Wait-Process -Id $second.Id -Timeout 15 } catch { }
+            Start-Sleep -Seconds 2
+            $running = Get-Process -Id $app.Id
+            $hwnd = $running.MainWindowHandle
+            if ($hwnd -eq [IntPtr]::Zero -or -not [NativeUiSmoke]::IsWindowVisible($hwnd)) {
+              throw 'Second launch did not show the native launcher window'
+            }
+            if (Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue) { throw 'WebView2 process found after opening the native launcher' }
+            $launcherMb = (Get-Process -Id $app.Id).WorkingSet64 / 1MB
+            Write-Host ("Native launcher working set: {0:N1} MB" -f $launcherMb)
+            if ($launcherMb -gt 30) { throw "Native launcher working set exceeded 30 MB: $launcherMb MB" }
+
+            # WM_CLOSE is the app's documented close-to-tray behavior.
+            [void][NativeUiSmoke]::SendMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+            Start-Sleep -Seconds 2
+            $trayMb = (Get-Process -Id $app.Id).WorkingSet64 / 1MB
+            Write-Host ("After close-to-tray working set: {0:N1} MB" -f $trayMb)
+            if ($trayMb -gt 30) { throw "After-close working set exceeded 30 MB: $trayMb MB" }
+            if (Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue) { throw 'WebView2 process found after closing the launcher' }
+          } finally {
+            if ($app -and -not $app.HasExited) { Stop-Process -Id $app.Id -Force }
+            Get-Process -Name ps5-launcher -ErrorAction SilentlyContinue | Stop-Process -Force
+          }

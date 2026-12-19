@@ -19,8 +19,9 @@ bar/gameplay overlay behavior migrated.
 ## Validation status
 
 - JavaScript reference suite: `npm run check` (53 tests passing).
-- Native Windows build/runtime, Task Manager WebView2 check, and working-set
-  measurements require a Windows runner/device. They were not measurable in
-the current Linux sandbox (which has no local `cargo` executable).
-- CI is the compiler authority for this milestone; verify the Windows backend
-  workflow before considering the native host validated.
+- Windows CI runs `cargo test`, builds the optimized app, launches it tray-only,
+  re-launches it to verify the native HWND is shown, closes it back to tray, and
+  checks that `msedgewebview2.exe` never appears. It records and gates all three
+  sampled working sets at 30 MB.
+- A local native run and Task Manager verification still require a Windows
+  device; the Linux sandbox has no local Rust toolchain or Windows desktop.
