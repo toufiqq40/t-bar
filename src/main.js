@@ -286,18 +286,26 @@ async function pickFile(filters) {
 }
 
 document.getElementById("browseAfterburnerBtn").addEventListener("click", async () => {
-  const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
-  if (p) {
-    document.getElementById("setAfterburner").value = p;
-    settingsDirty = true;
+  try {
+    const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
+    if (p) {
+      document.getElementById("setAfterburner").value = p;
+      settingsDirty = true;
+    }
+  } catch (err) {
+    reportError(err);
   }
 });
 
 document.getElementById("browseRtssBtn").addEventListener("click", async () => {
-  const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
-  if (p) {
-    document.getElementById("setRtss").value = p;
-    settingsDirty = true;
+  try {
+    const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
+    if (p) {
+      document.getElementById("setRtss").value = p;
+      settingsDirty = true;
+    }
+  } catch (err) {
+    reportError(err);
   }
 });
 
@@ -381,14 +389,22 @@ document.getElementById("browseExeBtn").addEventListener("click", async () => {
 
 document.getElementById("browseLogoBtn").addEventListener("click", async () => {
   const generation = modalGeneration;
-  const p = await pickFile([{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "ico"] }]);
-  if (p && generation === modalGeneration) document.getElementById("gameLogo").value = p;
+  try {
+    const p = await pickFile([{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "ico"] }]);
+    if (p && generation === modalGeneration) document.getElementById("gameLogo").value = p;
+  } catch (err) {
+    if (generation === modalGeneration) reportError(err);
+  }
 });
 
 document.getElementById("browseTrackedExeBtn").addEventListener("click", async () => {
   const generation = modalGeneration;
-  const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
-  if (p && generation === modalGeneration) document.getElementById("gameTrackedExe").value = p;
+  try {
+    const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
+    if (p && generation === modalGeneration) document.getElementById("gameTrackedExe").value = p;
+  } catch (err) {
+    if (generation === modalGeneration) reportError(err);
+  }
 });
 
 document.getElementById("saveGameBtn").addEventListener("click", async () => {
