@@ -6,6 +6,8 @@ mod native_window;
 mod native_forms;
 #[cfg(target_os = "windows")]
 mod native_images;
+#[cfg(target_os = "windows")]
+mod native_overlay;
 mod launch_plan;
 mod overlay;
 mod process_mgr;
@@ -531,23 +533,27 @@ fn show_bar_internal(app: &AppHandle) -> Result<(), String> {
             false,
         );
 
-        let bar = app
-            .get_webview_window("bar")
-            .ok_or_else(|| "The T-BAR overlay window is unavailable.".to_string())?;
-        #[cfg(target_os = "windows")]
-        {
-            let hwnd = bar
-                .hwnd()
-                .map_err(|e| format!("Could not access the overlay window: {e}"))?;
-            windows_ops::show_bar_and_focus(hwnd.0 as isize);
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            bar.show().map_err(|e| e.to_string())?;
-            bar.set_focus().map_err(|e| e.to_string())?;
+        if let Some(bar) = app.get_webview_window("bar") {
+            #[cfg(target_os = "windows")]
+            {
+                let hwnd = bar
+                    .hwnd()
+                    .map_err(|e| format!("Could not access the overlay window: {e}"))?;
+                windows_ops::show_bar_and_focus(hwnd.0 as isize);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                bar.show().map_err(|e| e.to_string())?;
+                bar.set_focus().map_err(|e| e.to_string())?;
+            }
+            let _ = app.emit_to("bar", "bar-opened", ());
+        } else {
+            #[cfg(target_os = "windows")]
+            native_overlay::show()?;
+            #[cfg(not(target_os = "windows"))]
+            return Err("The T-BAR overlay window is unavailable.".to_string());
         }
         *state.bar_visible.lock().map_err(|e| e.to_string())? = true;
-        let _ = app.emit_to("bar", "bar-opened", ());
         Ok(())
     })();
 
@@ -586,6 +592,9 @@ fn hide_bar_internal(app: &AppHandle, restore_focus: bool) -> Result<(), String>
             windows_ops::hide_bar_hard(hwnd.0 as isize);
         }
         let _ = bar.hide();
+    } else {
+        #[cfg(target_os = "windows")]
+        native_overlay::hide();
     }
 
     // Preserve the original focus sequence: hide, resume, then restore focus.
@@ -611,6 +620,11 @@ fn hide_bar_internal(app: &AppHandle, restore_focus: bool) -> Result<(), String>
             if !shown_again {
                 shown_again = bar.show().is_ok();
             }
+        } else {
+            #[cfg(target_os = "windows")]
+            {
+                shown_again = native_overlay::show().is_ok();
+            }
         }
         if shown_again {
             if let Ok(mut visible) = state.bar_visible.lock() {
@@ -625,10 +639,19 @@ fn hide_bar_internal(app: &AppHandle, restore_focus: bool) -> Result<(), String>
 fn toggle_bar(app: &AppHandle) {
     #[cfg(target_os = "windows")]
     if app.get_webview_window("bar").is_none() {
-        if native_window::is_visible() {
-            native_window::hide();
-        } else {
+        let is_open = app
+            .state::<AppState>()
+            .bar_visible
+            .lock()
+            .map(|visible| *visible)
+            .unwrap_or(false);
+        if is_open {
+            if let Err(error) = hide_bar_internal(app, true) {
+                emit_error(app, error);
+            }
+        } else if let Err(error) = show_bar_internal(app) {
             open_main_window(app);
+            emit_error(app, error);
         }
         return;
     }

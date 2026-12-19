@@ -256,6 +256,9 @@ pub fn spawn_gamepad_listener(app: AppHandle) {
                 }
                 if any_b && !prev_b {
                     if bar_open {
+                        #[cfg(target_os = "windows")]
+                        crate::native_overlay::close_from_input(app.clone());
+                        #[cfg(not(target_os = "windows"))]
                         let _ = app.emit_to("bar", "bar-close", ());
                     } else {
                         crate::native_window::hide();

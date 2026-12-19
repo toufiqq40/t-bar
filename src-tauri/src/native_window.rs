@@ -89,6 +89,7 @@ unsafe extern "system" fn window_proc(
 /// allowed if native window registration or creation fails.
 pub fn create(app: AppHandle) -> Result<(), String> {
     crate::native_forms::register()?;
+    crate::native_overlay::create(app.clone())?;
     let _ = crate::native_images::initialize();
     let (event_tx, event_rx) = mpsc::channel();
     app.state::<AppState>()

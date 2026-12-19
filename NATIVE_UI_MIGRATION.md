@@ -1,4 +1,4 @@
-# Native UI migration — milestone 1 spike
+# Native UI migration — milestone 5 in progress
 
 The Tauri app starts with an empty `app.windows` list. On Windows, its `setup`
 hook creates a standard 980×680 Win32 launcher HWND on Tauri's main thread.
@@ -28,11 +28,18 @@ missing, or invalid images. The image cache is bounded and evicts least-recently
 used entries; metadata changes produce a new cache key. Tile image fitting has
 platform-independent unit tests.
 
-This remains a functional migration slice, not full visual parity: tile and
-form drawing still use GDI/GDI+, Direct2D/DirectWrite parity is pending, and the
-overlay bar is not migrated. The existing `src/` frontend and tests remain the
-parity reference. Bar-specific Tauri WebView lookups have no corresponding
-window yet; bar/gameplay overlay behavior is not migrated.
+Milestone 5 introduces a native, topmost session HUD in place of the Tauri
+WebView bar on Windows. It shows the active game's elapsed session and local
+date/time, preserves the final session badge for the same one-minute grace
+period as the reference UI, and closes on Escape, mouse click, or controller B.
+The existing suspend/resume/focus lifecycle is reused, and local UI events
+repaint the HUD without a WebView.
+
+This remains a functional migration slice, not full visual parity: tile, form,
+and HUD drawing use GDI/GDI+, Direct2D/DirectWrite parity is pending, and the
+full overlay controls (game switching, tool actions, and confirmation flows)
+are not yet ported. The existing `src/` frontend and tests remain the parity
+reference.
 
 ## Validation status
 
