@@ -53,8 +53,10 @@ jobs:
             if (fs.existsSync("rust-test-output.log")) {
               const output = fs.readFileSync("rust-test-output.log", "utf8").replace(new RegExp(String.fromCharCode(27) + "\\[[0-9;]*m", "g"), "");
               const lines = output.split(/\r?\n/);
-              const diagnostics = lines.filter(line => /error(?:\[|:)|failed|could not compile|aborting|panicked|linker/i.test(line));
-              const excerpt = (diagnostics.length ? diagnostics : lines.slice(-80)).join("\n").slice(-12000);
+              const errorLines = lines.flatMap((line, index) => /error(?:\[|:)|failed|could not compile|aborting|panicked|linker/i.test(line) ? [index] : []);
+              const selected = new Set();
+              for (const index of errorLines) for (let line = Math.max(0, index - 4); line <= Math.min(lines.length - 1, index + 5); line++) selected.add(line);
+              const excerpt = (selected.size ? [...selected].sort((a, b) => a - b).map(index => lines[index]) : lines.slice(-80)).join("\n").slice(-10000);
               const escaped = excerpt.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
               console.log("::error title=Rust test output::" + escaped);
             }

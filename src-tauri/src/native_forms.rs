@@ -8,7 +8,7 @@ use windows_sys::Win32::Foundation::{HWND, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, SetBkColor, SetTextColor};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, EnableWindow, GetDlgItem, GetSystemMetrics,
+    DefWindowProcW, DestroyWindow, GetDlgItem, GetSystemMetrics,
     GetWindowTextLengthW, GetWindowTextW, MessageBoxW, RegisterClassW,
     SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow, WNDCLASSW,
     WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_OVERLAPPED,
@@ -59,6 +59,11 @@ static FORM: OnceLock<Mutex<Option<ActiveForm>>> = OnceLock::new();
 static FORM_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 static FIELD_BRUSH: OnceLock<isize> = OnceLock::new();
+
+#[link(name = "user32")]
+extern "system" {
+    fn EnableWindow(hwnd: HWND, enable: i32) -> i32;
+}
 
 fn form_state() -> &'static Mutex<Option<ActiveForm>> {
     FORM.get_or_init(|| Mutex::new(None))
