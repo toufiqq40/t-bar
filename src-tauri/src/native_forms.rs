@@ -181,8 +181,8 @@ unsafe fn create_controls(hwnd: HWND) {
         Some(Form::Settings(settings)) => create_settings_fields(hwnd, &settings),
         None => return,
     }
-    child(hwnd, "BUTTON", "Cancel", 405, button_y, 110, 34, CANCEL, WS_TABSTOP | BS_PUSHBUTTON);
-    child(hwnd, "BUTTON", "Save", 285, button_y, 110, 34, SAVE, WS_TABSTOP | BS_PUSHBUTTON);
+    child(hwnd, "BUTTON", "Cancel", 405, button_y, 110, 34, CANCEL, WS_TABSTOP | BS_PUSHBUTTON as u32);
+    child(hwnd, "BUTTON", "Save", 285, button_y, 110, 34, SAVE, WS_TABSTOP | BS_PUSHBUTTON as u32);
 }
 
 unsafe fn create_game_fields(hwnd: HWND, game: Option<&GameEntry>) {
@@ -208,14 +208,14 @@ unsafe fn create_settings_fields(hwnd: HWND, settings: &Settings) {
 unsafe fn field(hwnd: HWND, label: &str, id: u16, value: &str, y: i32, width: i32, browse: Option<(u16, &str)>) {
     child(hwnd, "STATIC", label, 22, y, FORM_W - 44, 20, 0, 0);
     let field_width = if browse.is_some() { width - 94 } else { width };
-    child(hwnd, "EDIT", value, 22, y + 22, field_width, 28, id, WS_TABSTOP | ES_AUTOHSCROLL);
+    child(hwnd, "EDIT", value, 22, y + 22, field_width, 28, id, WS_TABSTOP | ES_AUTOHSCROLL as u32);
     if let Some((browse_id, text)) = browse {
-        child(hwnd, "BUTTON", text, 22 + field_width + 8, y + 22, 86, 28, browse_id, WS_TABSTOP | BS_PUSHBUTTON);
+        child(hwnd, "BUTTON", text, 22 + field_width + 8, y + 22, 86, 28, browse_id, WS_TABSTOP | BS_PUSHBUTTON as u32);
     }
 }
 
 unsafe fn checkbox(hwnd: HWND, text: &str, id: u16, y: i32, checked: bool) {
-    let control = child(hwnd, "BUTTON", text, 22, y, FORM_W - 44, 28, id, WS_TABSTOP | BS_AUTOCHECKBOX);
+    let control = child(hwnd, "BUTTON", text, 22, y, FORM_W - 44, 28, id, WS_TABSTOP | BS_AUTOCHECKBOX as u32);
     SendMessageW(control, BM_SETCHECK, if checked { 1 } else { 0 }, 0);
 }
 
