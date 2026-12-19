@@ -48,7 +48,7 @@ pub fn create() -> Result<(), String> {
             hInstance: instance,
             hIcon: std::ptr::null_mut(),
             hCursor: std::ptr::null_mut(),
-            hbrBackground: (windows_sys::Win32::UI::WindowsAndMessaging::COLOR_WINDOW + 1) as _,
+            hbrBackground: (windows_sys::Win32::Graphics::Gdi::COLOR_WINDOW + 1) as _,
             lpszMenuName: std::ptr::null(),
             lpszClassName: CLASS_NAME.as_ptr(),
         };
