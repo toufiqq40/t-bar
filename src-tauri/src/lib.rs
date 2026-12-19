@@ -693,6 +693,7 @@ fn quit(app: &AppHandle) {
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     let start_minimized = args.iter().any(|a| a == "--minimized");
+    let start_with_native_hud = args.iter().any(|a| a == "--show-native-hud");
     let app_state = match AppState::new() {
         Ok(state) => state,
         Err(e) => {
@@ -770,7 +771,9 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             {
                 native_window::create(app.handle().clone()).map_err(std::io::Error::other)?;
-                if !start_minimized {
+                if start_with_native_hud {
+                    toggle_bar(app.handle());
+                } else if !start_minimized {
                     native_window::show();
                 }
             }

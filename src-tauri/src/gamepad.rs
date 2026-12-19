@@ -234,22 +234,17 @@ pub fn spawn_gamepad_listener(app: AppHandle) {
                         continue;
                     }
                     next_repeat[dir] = now + Duration::from_millis(REPEAT_DELAY_MS);
-                    if dir == DIR_LEFT || dir == DIR_RIGHT {
-                        let delta = if dir == DIR_LEFT { -1 } else { 1 };
-                        if bar_open {
-                            let _ = app.emit_to("bar", "bar-nav", delta);
-                        } else {
-                            crate::native_window::gamepad_navigate(delta);
-                        }
-                    } else {
-                        let delta = if dir == DIR_UP { -1 } else { 1 };
-                        let _ = app.emit_to("bar", "bar-nav-y", delta);
+                    let delta = if dir == DIR_LEFT || dir == DIR_UP { -1 } else { 1 };
+                    if bar_open {
+                        crate::native_overlay::gamepad_navigate(delta);
+                    } else if dir == DIR_LEFT || dir == DIR_RIGHT {
+                        crate::native_window::gamepad_navigate(delta);
                     }
                 }
 
                 if any_a && !prev_a {
                     if bar_open {
-                        let _ = app.emit_to("bar", "bar-select", ());
+                        crate::native_overlay::gamepad_select();
                     } else {
                         crate::native_window::gamepad_select();
                     }
