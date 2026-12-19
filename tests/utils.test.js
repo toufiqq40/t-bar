@@ -1,18 +1,41 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  SESSION_BADGE_GRACE_MS,
   formatHours,
   formatTimerHMS,
   hoursToSeconds,
   playtimeSecondsForSave,
   secondsToHoursInput,
+  sessionBadgeVisible,
 } from "../src/utils.js";
 
 test("playtime display and timer formatting", () => {
   assert.equal(formatHours(3600), "1.0h");
   assert.equal(formatHours(undefined), "0.0h");
+  assert.equal(formatHours(0), "0.0h");
+  // Sub-hour sessions must not render as a misleading "0.0h".
+  assert.equal(formatHours(1), "1m");
+  assert.equal(formatHours(30), "1m");
+  assert.equal(formatHours(1500), "25m");
+  assert.equal(formatHours(3599), "59m");
   assert.equal(formatTimerHMS(3661), "01:01:01");
   assert.equal(formatTimerHMS(undefined), "00:00:00");
+});
+
+test("the session badge shows only while a game runs or during its minute of grace", () => {
+  assert.equal(sessionBadgeVisible(true, null, 0), true, "running session");
+  assert.equal(
+    sessionBadgeVisible(false, 1_000_000, 1_000_000 + SESSION_BADGE_GRACE_MS - 1),
+    true,
+    "inside the grace window",
+  );
+  assert.equal(
+    sessionBadgeVisible(false, 1_000_000, 1_000_000 + SESSION_BADGE_GRACE_MS),
+    false,
+    "grace expired",
+  );
+  assert.equal(sessionBadgeVisible(false, null, 9_999_999), false, "never ran");
 });
 
 test("unchanged playtime survives opening and saving the edit modal exactly", () => {

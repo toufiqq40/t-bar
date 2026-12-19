@@ -183,12 +183,17 @@ impl OverlayManager {
     }
 
     /// Closes only processes started by T-BAR and still matching their original path.
-    pub fn close_owned(&self) -> Result<(), String> {
+    /// Closes the overlay tools T-BAR manages: every tool it started plus
+    /// any currently running instance that matches the configured path (or
+    /// the default tool name), so RTSS and MSI Afterburner are closed after
+    /// a game even when T-BAR did not launch them itself.
+    pub fn close_owned(&self, settings: &Settings) -> Result<(), String> {
         self.cancel_cleanup();
         let mut state = self.state.lock().map_err(|e| e.to_string())?;
         let owned = std::mem::take(&mut state.owned);
         let mut retained = Vec::new();
         let mut errors = Vec::new();
+        let mut closed_pids: Vec<u32> = Vec::new();
 
         for tool in owned {
             match windows_ops::process_matches(tool.identity, &tool.path) {
@@ -203,12 +208,36 @@ impl OverlayManager {
                             tool.identity.pid
                         ));
                         retained.push(tool);
+                    } else {
+                        closed_pids.push(tool.identity.pid);
                     }
                 }
                 Err(e) => {
                     errors.push(e);
                     retained.push(tool);
                 }
+            }
+        }
+
+        // Tools that were already running when T-BAR saw them are not in
+        // the owned list, but they are still T-BAR's configured tools:
+        // close them too. kill_process_tree re-verifies the identity
+        // (PID + creation time) before signalling anything.
+        for kind in ToolKind::ALL {
+            match self.find_running(kind, settings) {
+                Ok(Some(identity)) if !closed_pids.contains(&identity.pid) => {
+                    if let Err(e) =
+                        windows_ops::kill_process_tree(identity, Duration::from_secs(5))
+                    {
+                        errors.push(format!(
+                            "Could not close {} (PID {}): {e}",
+                            kind.display_name(),
+                            identity.pid
+                        ));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => errors.push(e),
             }
         }
         state.owned = retained;

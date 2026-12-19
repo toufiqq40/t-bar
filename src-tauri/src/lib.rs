@@ -46,7 +46,9 @@ fn exit_overlay_tools(app: AppHandle) -> Result<OverlayStatus, String> {
     let pm = app.state::<ProcessManager>();
     let _lifecycle = pm.lifecycle.lock().map_err(|e| e.to_string())?;
     let overlay = app.state::<OverlayManager>();
-    let close_error = overlay.close_owned().err();
+    let close_error = data_snapshot(&app)
+        .and_then(|data| overlay.close_owned(&data.settings))
+        .err();
     let status = data_snapshot(&app).and_then(|data| overlay.status(&data.settings));
     match status {
         Ok(status) => {
@@ -635,7 +637,8 @@ fn quit(app: &AppHandle) {
                 "Stop the running game before quitting so its playtime can be saved.".to_string(),
             );
         }
-        app.state::<OverlayManager>().close_owned()
+        let data = data_snapshot(app)?;
+        app.state::<OverlayManager>().close_owned(&data.settings)
     })();
     if let Err(e) = result {
         open_main_window(app);
