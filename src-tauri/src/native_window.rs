@@ -6,11 +6,13 @@
 
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetSystemMetrics, RegisterClassW, ShowWindow,
-    SetForegroundWindow, SetFocus, UpdateWindow, WNDCLASSW, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY,
+    CreateWindowExW, DefWindowProcW, GetSystemMetrics, RegisterClassW, SetForegroundWindow,
+    ShowWindow, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, SM_CXSCREEN, SM_CYSCREEN,
+    SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY,
 };
 
 const CLASS_NAME: [u16; 18] = [
