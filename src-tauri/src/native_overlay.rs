@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetSystemMetrics, RegisterClassW, SetForegroundWindow,
     SetTimer, ShowWindow, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, SW_HIDE,
-    SW_SHOW, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_PAINT, WM_TIMER,
+    SW_SHOW, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_PAINT, WM_TIMER,
     SM_CXSCREEN,
 };
 
@@ -154,7 +154,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             0
         }
-        WM_KEYDOWN if wparam as u32 == VK_ESCAPE => {
+        WM_KEYDOWN if wparam as u32 == VK_ESCAPE as u32 => {
             if let Some(app) = APP.get().cloned() {
                 close_from_input(app);
             }
