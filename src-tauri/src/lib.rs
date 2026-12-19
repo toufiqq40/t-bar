@@ -5,6 +5,7 @@ mod overlay;
 mod process_mgr;
 mod session_clock;
 mod state;
+mod suspend_journal;
 mod windows_ops;
 
 use overlay::{OverlayManager, OverlayStatus};
@@ -547,7 +548,7 @@ fn show_bar_internal(app: &AppHandle) -> Result<(), String> {
             }
             let _ = bar.hide();
         }
-        return match pm.resume_if_suspended() {
+        return match pm.resume_if_suspended(app) {
             Ok(_) => Err(show_error),
             Err(resume_error) => Err(format!(
                 "{show_error}; additionally could not resume the game: {resume_error}"
@@ -577,7 +578,7 @@ fn hide_bar_internal(app: &AppHandle, restore_focus: bool) -> Result<(), String>
     }
 
     // Preserve the original focus sequence: hide, resume, then restore focus.
-    let resume_result = pm.resume_if_suspended();
+    let resume_result = pm.resume_if_suspended(app);
     if was_open && restore_focus {
         #[cfg(target_os = "windows")]
         {
@@ -655,6 +656,27 @@ pub fn run() {
             return;
         }
     };
+
+    // Resume anything a previous run froze before the UI appears. A hard
+    // kill (Task Manager) runs no code at all at the moment of death, so
+    // this startup pass is the only recovery it can ever get.
+    suspend_journal::set_path(&app_state.data_path);
+    let recovery = suspend_journal::recover_from_journal();
+    for error in &recovery.errors {
+        eprintln!("Could not resume a frozen process on startup: {error}");
+    }
+
+    // Best-effort unfreeze if the app dies from a main-thread panic.
+    // Background-thread panics leave T-BAR running, so unfreezing there
+    // would desync the pause state — only the main thread may recover.
+    let main_thread = std::thread::current().id();
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() == main_thread {
+            let _ = suspend_journal::recover_from_journal();
+        }
+        previous_hook(info);
+    }));
 
     // Config windows can load and invoke commands before setup() runs.
     // Every state they access must therefore be registered on the Builder.
@@ -741,8 +763,17 @@ pub fn run() {
             hide_bar,
             hide_main_window,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running T-BAR");
+        .build(tauri::generate_context!())
+        .expect("error while running T-BAR")
+        .run(|_app, event| {
+            // ExitRequested can be cancelled by a handler, which would
+            // unfreeze the game while the app keeps running; only the
+            // final Exit is safe. quit() already refuses to exit with a
+            // game running, so this is normally a no-op.
+            if let tauri::RunEvent::Exit = event {
+                let _ = suspend_journal::recover_from_journal();
+            }
+        });
 }
 
 #[cfg(test)]

@@ -45,6 +45,7 @@ The target must not already be running when launching a new session. If it never
 - Editing metadata preserves playtime recorded while the edit dialog was open, unless the user explicitly changes the playtime field.
 - Edit buttons resolve the current game record even when cards are reused.
 - Paths chosen through Settings' Browse buttons remain unsaved edits across background refreshes.
+- Opening the overlay freezes the game; the freeze is journaled to `suspended.json` beside `games.json` **before** it is applied. If T-BAR crashes or is killed while a game is frozen, the next T-BAR start automatically resumes it (a normal exit and a main-thread panic also trigger recovery). The journal entry is cleared only after a resume succeeds or the process is confirmed exited, and a process whose PID/creation-time identity no longer matches is never touched. A hard kill cannot run cleanup at the moment of death — startup recovery covers that case.
 
 The JavaScript tests include launcher DOM regressions for stale edits, Browse persistence, explicit versus untouched playtime, and cancellation during icon extraction. Rust tests cover launch validation, metadata/playtime merging, storage migration, and persistence.
 
