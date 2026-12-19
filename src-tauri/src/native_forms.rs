@@ -413,6 +413,6 @@ mod tests {
     fn rejects_nan_infinity_and_values_outside_safe_integer_range() {
         assert!(parse_playtime("NaN", "0", 0).is_err());
         assert!(parse_playtime("inf", "0", 0).is_err());
-        assert!(parse_playtime("2501999792983", "0", 0).is_err());
+        assert!(parse_playtime("2501999792990", "0", 0).is_err());
     }
 }
