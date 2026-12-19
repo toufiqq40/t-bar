@@ -1,7 +1,8 @@
 //! Native top-center session HUD replacing the WebView bar on Windows.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, RECT};
@@ -10,7 +11,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     SetBkMode, SetTextColor, TextOutW, PAINTSTRUCT, TRANSPARENT,
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    SetFocus, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW, SM_CXSCREEN,
 };
@@ -18,9 +21,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::process_mgr::ProcessManager;
 use crate::state::AppState;
 
-const WIDTH: i32 = 520;
-const HEIGHT: i32 = 128;
+const WIDTH: i32 = 780;
+const HEIGHT: i32 = 204;
+const BUTTON_LEFT: i32 = 24;
+const BUTTON_TOP: i32 = 142;
+const BUTTON_WIDTH: i32 = 140;
+const BUTTON_GAP: i32 = 8;
 const SESSION_GRACE: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+enum PendingAction {
+    Kill,
+    Switch { game_id: String, game_name: String },
+}
 
 #[derive(Default)]
 struct BadgeState {
@@ -33,8 +46,10 @@ struct BadgeState {
 }
 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
+static FOCUSED_ACTION: AtomicUsize = AtomicUsize::new(0);
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static BADGE: OnceLock<Mutex<BadgeState>> = OnceLock::new();
+static PENDING_ACTION: OnceLock<Mutex<Option<PendingAction>>> = OnceLock::new();
 
 fn badge_state() -> &'static Mutex<BadgeState> {
     BADGE.get_or_init(|| Mutex::new(BadgeState::default()))
@@ -95,6 +110,15 @@ pub fn is_visible() -> bool {
 }
 
 pub fn close_from_input(app: AppHandle) {
+    let pending = PENDING_ACTION
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map(|action| action.is_some())
+        .unwrap_or(false);
+    if pending {
+        clear_confirmation();
+        return;
+    }
     if let Err(error) = crate::hide_bar_internal(&app, true) {
         crate::emit_error(&app, error);
     }
@@ -109,10 +133,77 @@ pub fn is_hud(hwnd: HWND) -> bool {
 }
 
 pub fn handle_key(key: u32) {
-    if key == VK_ESCAPE as u32 {
-        if let Some(app) = APP.get().cloned() {
-            close_from_input(app);
+    let pending = PENDING_ACTION
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map(|action| action.is_some())
+        .unwrap_or(false);
+    if pending {
+        match key {
+            key if key == VK_ESCAPE as u32 => clear_confirmation(),
+            key if key == VK_RETURN as u32 => confirm_action(),
+            _ => {}
         }
+        return;
+    }
+    match key {
+        key if key == VK_ESCAPE as u32 => {
+            if let Some(app) = APP.get().cloned() { close_from_input(app); }
+        }
+        key if key == VK_LEFT as u32 => request_switch(-1),
+        key if key == VK_RIGHT as u32 => request_switch(1),
+        key if key == b'O' as u32 => toggle_osd(),
+        key if key == b'T' as u32 => exit_tools(),
+        key if key == b'K' as u32 => request_kill(),
+        key if key == VK_RETURN as u32 => dispatch_action(FOCUSED_ACTION.load(Ordering::Relaxed)),
+        _ => {}
+    }
+}
+
+pub fn handle_mouse(lparam: isize) {
+    let x = (lparam as u32 & 0xffff) as u16 as i16 as i32;
+    let y = ((lparam as u32 >> 16) & 0xffff) as u16 as i16 as i32;
+    let pending = PENDING_ACTION
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map(|action| action.is_some())
+        .unwrap_or(false);
+    if pending {
+        if y >= BUTTON_TOP && x < WIDTH / 2 { confirm_action(); }
+        else if y >= BUTTON_TOP { clear_confirmation(); }
+        return;
+    }
+    if y < BUTTON_TOP || y >= BUTTON_TOP + 36 { return; }
+    let Some(index) = button_index(x, y) else { return; };
+    FOCUSED_ACTION.store(index, Ordering::Relaxed);
+    dispatch_action(index);
+}
+
+pub fn gamepad_navigate(delta: i32) {
+    let current = FOCUSED_ACTION.load(Ordering::Relaxed).min(4) as i32;
+    let next = (current + delta.signum()).rem_euclid(5) as usize;
+    FOCUSED_ACTION.store(next, Ordering::Relaxed);
+    invalidate();
+}
+
+pub fn gamepad_select() {
+    let pending = PENDING_ACTION
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map(|action| action.is_some())
+        .unwrap_or(false);
+    if pending { confirm_action(); }
+    else { dispatch_action(FOCUSED_ACTION.load(Ordering::Relaxed)); }
+}
+
+fn dispatch_action(index: usize) {
+    match index {
+        0 => request_switch(-1),
+        1 => request_switch(1),
+        2 => toggle_osd(),
+        3 => exit_tools(),
+        4 => request_kill(),
+        _ => {}
     }
 }
 
@@ -123,6 +214,95 @@ pub fn tick(hwnd: HWND) {
             close_from_input(app);
         }
     } else {
+        unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
+    }
+}
+
+fn button_index(x: i32, y: i32) -> Option<usize> {
+    if !(BUTTON_TOP..BUTTON_TOP + 36).contains(&y) || x < BUTTON_LEFT {
+        return None;
+    }
+    let offset = x - BUTTON_LEFT;
+    let step = BUTTON_WIDTH + BUTTON_GAP;
+    let index = offset / step;
+    if index >= 5 || offset % step >= BUTTON_WIDTH {
+        None
+    } else {
+        Some(index as usize)
+    }
+}
+
+fn request_kill() {
+    let running = APP.get().and_then(|app| app.state::<ProcessManager>().info().ok())
+        .is_some_and(|session| session.running);
+    if running {
+        set_confirmation(Some(PendingAction::Kill));
+    }
+}
+
+fn request_switch(delta: isize) {
+    let Some(app) = APP.get() else { return; };
+    let Some(session) = app.state::<ProcessManager>().info().ok().filter(|s| s.running) else { return; };
+    let games = crate::native_window::visible_games();
+    if games.len() < 2 { return; }
+    let Some(current) = games.iter().position(|game| Some(game.id.as_str()) == session.game_id.as_deref()) else { return; };
+    let index = (current as isize + delta).rem_euclid(games.len() as isize) as usize;
+    let target = &games[index];
+    set_confirmation(Some(PendingAction::Switch {
+        game_id: target.id.clone(),
+        game_name: target.name.clone(),
+    }));
+}
+
+fn set_confirmation(action: Option<PendingAction>) {
+    if let Ok(mut current) = PENDING_ACTION.get_or_init(|| Mutex::new(None)).lock() {
+        *current = action;
+    }
+    invalidate();
+}
+
+fn clear_confirmation() {
+    set_confirmation(None);
+}
+
+fn confirm_action() {
+    let action = PENDING_ACTION
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|mut action| action.take());
+    let (Some(app), Some(action)) = (APP.get().cloned(), action) else { return; };
+    invalidate();
+    thread::spawn(move || {
+        let result = match action {
+            PendingAction::Kill => crate::force_kill_game(app.clone()).map(|_| ()),
+            PendingAction::Switch { game_id, .. } => crate::switch_game(app.clone(), game_id).map(|_| ()),
+        };
+        if let Err(error) = result { crate::emit_error(&app, error); }
+    });
+}
+
+fn toggle_osd() {
+    let Some(app) = APP.get().cloned() else { return; };
+    thread::spawn(move || {
+        if let Err(error) = crate::toggle_rtss_osd(app.clone()) {
+            crate::emit_error(&app, error);
+        }
+    });
+}
+
+fn exit_tools() {
+    let Some(app) = APP.get().cloned() else { return; };
+    thread::spawn(move || {
+        if let Err(error) = crate::exit_overlay_tools(app.clone()) {
+            crate::emit_error(&app, error);
+        }
+    });
+}
+
+fn invalidate() {
+    let hwnd = window();
+    if !hwnd.is_null() {
         unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
     }
 }
@@ -193,7 +373,9 @@ pub unsafe fn paint(hwnd: HWND) {
     }
     SetBkMode(hdc, TRANSPARENT as i32);
     SetTextColor(hdc, 0x00F1F5F9);
-    draw_text(hdc, 24, 18, "T-BAR  /  SESSION");
+    draw_text(hdc, 24, 16, "T-BAR  /  SESSION");
+    SetTextColor(hdc, 0x0094A3B8);
+    draw_text(hdc, WIDTH - 128, 16, "ESC / B  Close");
 
     let app = APP.get();
     let session = app.and_then(|app| app.state::<ProcessManager>().info().ok());
@@ -212,13 +394,13 @@ pub unsafe fn paint(hwnd: HWND) {
         } else {
             session.as_ref().and_then(|value| value.game_name.as_deref())
         }.unwrap_or("Game session");
-        draw_text(hdc, 24, 48, game);
+        draw_text(hdc, 24, 43, game);
         let status = format!("{}  {}", if running { "PLAYING" } else { "SESSION ENDED" }, format_timer(seconds));
         SetTextColor(hdc, if running { 0x00FFE500 } else { 0x0094A3B8 });
-        draw_text(hdc, 24, 78, &status);
+        draw_text(hdc, 24, 70, &status);
     } else {
         SetTextColor(hdc, 0x0094A3B8);
-        draw_text(hdc, 24, 58, "No active game session");
+        draw_text(hdc, 24, 54, "No active game session");
     }
 
     if let Some(app) = app {
@@ -229,9 +411,48 @@ pub unsafe fn paint(hwnd: HWND) {
         let clock = if use_24h { format!("{hour:02}:{:02}", now.wMinute) } else { format!("{hour}:{:02} {}", now.wMinute, if now.wHour < 12 { "AM" } else { "PM" }) };
         let date = format!("{:02}/{:02}/{:04}  {clock}", now.wMonth, now.wDay, now.wYear);
         SetTextColor(hdc, 0x0094A3B8);
-        draw_text(hdc, 24, 104, &date);
+        draw_text(hdc, 24, 103, &date);
+    }
+
+    let pending = PENDING_ACTION.get_or_init(|| Mutex::new(None)).lock().ok().and_then(|action| action.clone());
+    if let Some(action) = pending {
+        SetTextColor(hdc, 0x00F1F5F9);
+        match action {
+            PendingAction::Kill => draw_text(hdc, 320, 48, "Force quit the running game?"),
+            PendingAction::Switch { game_name, .. } => draw_text(hdc, 320, 48, &format!("Switch to {game_name}?")),
+        }
+        draw_button(hdc, BUTTON_LEFT + 170, BUTTON_TOP, "Enter  Confirm", true, true);
+        draw_button(hdc, BUTTON_LEFT + 410, BUTTON_TOP, "Esc  Cancel", true, false);
+    } else {
+        let running = session.as_ref().is_some_and(|value| value.running);
+        let can_switch = running && crate::native_window::visible_games().len() > 1;
+        let osd_on = app.and_then(|app| app.state::<AppState>().osd_on.lock().ok().map(|on| *on)).unwrap_or(false);
+        let labels = ["< Previous", "Next >", if osd_on { "OSD: ON" } else { "OSD: OFF" }, "Exit Tools", "Force Kill"];
+        for (index, label) in labels.iter().enumerate() {
+            let enabled = if index < 2 { can_switch } else if index == 4 { running } else { true };
+            let x = BUTTON_LEFT + index as i32 * (BUTTON_WIDTH + BUTTON_GAP);
+            draw_button(hdc, x, BUTTON_TOP, label, enabled, index == FOCUSED_ACTION.load(Ordering::Relaxed));
+        }
+        SetTextColor(hdc, 0x0094A3B8);
+        draw_text(hdc, 24, 184, "Arrows switch  ·  Enter select  ·  O OSD  ·  T tools  ·  K kill  ·  Esc close");
     }
     EndPaint(hwnd, &paint);
+}
+
+unsafe fn draw_button(hdc: windows_sys::Win32::Graphics::Gdi::HDC, x: i32, y: i32, label: &str, enabled: bool, focused: bool) {
+    let rect = RECT { left: x, top: y, right: x + BUTTON_WIDTH, bottom: y + 34 };
+    let brush = CreateSolidBrush(if enabled { 0x00261812 } else { 0x0017110E });
+    if !brush.is_null() {
+        FillRect(hdc, &rect, brush);
+        DeleteObject(brush);
+    }
+    let frame = CreateSolidBrush(if focused { 0x00FFE500 } else if enabled { 0x00A855F7 } else { 0x00505050 });
+    if !frame.is_null() {
+        FrameRect(hdc, &rect, frame);
+        DeleteObject(frame);
+    }
+    SetTextColor(hdc, if enabled { 0x00F1F5F9 } else { 0x00708090 });
+    draw_text(hdc, x + 10, y + 10, label);
 }
 
 unsafe fn draw_text(hdc: windows_sys::Win32::Graphics::Gdi::HDC, x: i32, y: i32, text: &str) {
@@ -253,7 +474,7 @@ fn wide(text: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{record_session, BadgeState};
+    use super::{button_index, record_session, BadgeState, BUTTON_GAP, BUTTON_LEFT, BUTTON_TOP, BUTTON_WIDTH};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -283,5 +504,15 @@ mod tests {
         assert_eq!(badge.previous_game.as_deref(), Some("g2"));
         assert_eq!(badge.last_game_name.as_deref(), Some("Game Two"));
         assert_eq!(badge.last_elapsed_seconds, 7);
+    }
+
+    #[test]
+    fn overlay_buttons_have_disjoint_click_targets_and_ignore_gaps() {
+        assert_eq!(button_index(BUTTON_LEFT, BUTTON_TOP), Some(0));
+        assert_eq!(button_index(BUTTON_LEFT + BUTTON_WIDTH - 1, BUTTON_TOP + 10), Some(0));
+        assert_eq!(button_index(BUTTON_LEFT + BUTTON_WIDTH, BUTTON_TOP + 10), None);
+        assert_eq!(button_index(BUTTON_LEFT + BUTTON_WIDTH + BUTTON_GAP, BUTTON_TOP + 10), Some(1));
+        assert_eq!(button_index(BUTTON_LEFT, BUTTON_TOP - 1), None);
+        assert_eq!(button_index(BUTTON_LEFT, BUTTON_TOP + 36), None);
     }
 }

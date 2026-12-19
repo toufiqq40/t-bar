@@ -91,9 +91,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_LBUTTONUP => {
             if crate::native_overlay::is_hud(hwnd) {
-                if let Some(app) = APP.get().cloned() {
-                    crate::native_overlay::close_from_input(app);
-                }
+                crate::native_overlay::handle_mouse(lparam);
             } else if !handle_header_click(hwnd, lparam)
                 && !handle_kill_click(hwnd, lparam)
                 && !handle_edit_click(hwnd, lparam)
@@ -248,7 +246,7 @@ fn invalidate() {
     }
 }
 
-fn visible_games() -> Vec<GameEntry> {
+pub(crate) fn visible_games() -> Vec<GameEntry> {
     let Some(app) = APP.get() else {
         return Vec::new();
     };

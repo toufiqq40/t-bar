@@ -35,11 +35,16 @@ period as the reference UI, and closes on Escape, mouse click, or controller B.
 The existing suspend/resume/focus lifecycle is reused, and local UI events
 repaint the HUD without a WebView.
 
-This remains a functional migration slice, not full visual parity: tile, form,
-and HUD drawing use GDI/GDI+, Direct2D/DirectWrite parity is pending, and the
-full overlay controls (game switching, tool actions, and confirmation flows)
-are not yet ported. The existing `src/` frontend and tests remain the parity
-reference.
+Milestone 6 ports the remaining HUD actions to native controls: previous/next
+game switching with confirmation, OSD toggle, overlay-tool exit, and force-kill
+confirmation. Mouse, keyboard, and gamepad navigation share the same action
+handlers; process operations run away from the UI thread. Target selection is
+kept consistent with the launcher's running/recent/high-playtime ordering.
+
+This completes the native behavior slice, but not full visual parity: tile,
+form, and HUD drawing still use GDI/GDI+, while Direct2D/DirectWrite parity and
+additional end-to-end interaction coverage remain. The existing `src/` frontend
+and tests remain the parity reference.
 
 ## Validation status
 
