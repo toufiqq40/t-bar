@@ -9,8 +9,9 @@ use std::time::Instant;
 use tauri::{AppHandle, Manager};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect, InvalidateRect,
-    SetBkMode, SetTextColor, TextOutW, UpdateWindow, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect,
+    InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, TextOutW, UpdateWindow,
+    PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
@@ -276,6 +277,64 @@ fn sort_game_entries(mut games: Vec<GameEntry>, running_id: Option<&str>) -> Vec
     games
 }
 
+unsafe fn draw_launcher_background(hdc: windows_sys::Win32::Graphics::Gdi::HDC, client: &RECT) {
+    // Approximate the reference CSS's dark blue radial wash using a restrained
+    // top-to-bottom gradient that remains cheap to repaint on the native HWND.
+    let height = (client.bottom - client.top).max(1);
+    let bands = height.min(96);
+    for band in 0..bands {
+        let t = 1.0 - band as f32 / (bands - 1).max(1) as f32;
+        let r = (7.0 + 13.0 * t) as u32;
+        let g = (10.0 + 10.0 * t) as u32;
+        let b = (16.0 + 20.0 * t) as u32;
+        let color = (b << 16) | (g << 8) | r;
+        let brush = CreateSolidBrush(color);
+        if brush.is_null() { continue; }
+        let top = client.top + band * height / bands;
+        let bottom = client.top + (band + 1) * height / bands;
+        let stripe = RECT { left: client.left, top, right: client.right, bottom };
+        FillRect(hdc, &stripe, brush);
+        DeleteObject(brush);
+    }
+}
+
+unsafe fn draw_tile_surface(hdc: windows_sys::Win32::Graphics::Gdi::HDC, rect: &RECT, focused: bool) {
+    let fill = CreateSolidBrush(if focused { 0x00221812 } else { 0x00271A12 });
+    let pen = CreatePen(PS_SOLID, if focused { 2 } else { 1 }, if focused { 0x00FFE500 } else { 0x00313B4B });
+    if fill.is_null() || pen.is_null() {
+        if !fill.is_null() { DeleteObject(fill); }
+        if !pen.is_null() { DeleteObject(pen); }
+        return;
+    }
+    let old_brush = SelectObject(hdc, fill as _);
+    let old_pen = SelectObject(hdc, pen as _);
+    RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, 16, 16);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(fill);
+    DeleteObject(pen);
+}
+
+unsafe fn draw_pill(hdc: windows_sys::Win32::Graphics::Gdi::HDC, x: i32, y: i32, width: i32, height: i32, label: &str, active: bool) {
+    let rect = RECT { left: x, top: y, right: x + width, bottom: y + height };
+    let fill = CreateSolidBrush(if active { 0x00FFF1E2 } else { 0x0032241B });
+    let pen = CreatePen(PS_SOLID, 1, if active { 0x00FFF1E2 } else { 0x004B3B31 });
+    if fill.is_null() || pen.is_null() {
+        if !fill.is_null() { DeleteObject(fill); }
+        if !pen.is_null() { DeleteObject(pen); }
+        return;
+    }
+    let old_brush = SelectObject(hdc, fill as _);
+    let old_pen = SelectObject(hdc, pen as _);
+    RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, 12, 12);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(fill);
+    DeleteObject(pen);
+    SetTextColor(hdc, if active { 0x001F1208 } else { 0x00F0E8E2 });
+    draw_text(hdc, x + 10, y + 9, label);
+}
+
 unsafe fn paint(hwnd: HWND) {
     let mut paint: PAINTSTRUCT = std::mem::zeroed();
     let hdc = BeginPaint(hwnd, &mut paint);
@@ -284,11 +343,15 @@ unsafe fn paint(hwnd: HWND) {
     }
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut client);
+    draw_launcher_background(hdc, &client);
     SetBkMode(hdc, TRANSPARENT as i32);
     SetTextColor(hdc, 0x00F1F5F9);
     draw_text(hdc, 32, 28, "T-BAR");
-    draw_text(hdc, (client.right - 182).max(32), 28, "+ Add Game");
-    draw_text(hdc, (client.right - 92).max(32), 28, "Settings");
+    SetTextColor(hdc, 0x00A8B4C8);
+    draw_text(hdc, 32, 48, "YOUR LIBRARY");
+    draw_pill(hdc, (client.right - 182).max(32), 22, 84, 32, "+ Add Game", false);
+    draw_pill(hdc, (client.right - 92).max(32), 22, 72, 32, "Settings", false);
+    SetTextColor(hdc, 0x00F1F5F9);
     draw_text(hdc, 32, 62, "Your games");
     draw_status(hdc, &client);
 
@@ -316,18 +379,7 @@ unsafe fn paint(hwnd: HWND) {
                 right: left + TILE_WIDTH,
                 bottom: top + TILE_HEIGHT,
             };
-            let brush = CreateSolidBrush(0x00261812);
-            if !brush.is_null() {
-                FillRect(hdc, &rect, brush);
-                if index == FOCUSED_GAME.load(Ordering::Relaxed) {
-                    let focus_brush = CreateSolidBrush(0x00FFE500);
-                    if !focus_brush.is_null() {
-                        FrameRect(hdc, &rect, focus_brush);
-                        DeleteObject(focus_brush);
-                    }
-                }
-                DeleteObject(brush);
-            }
+            draw_tile_surface(hdc, &rect, index == FOCUSED_GAME.load(Ordering::Relaxed));
             let logo_rect = RECT {
                 left: left + 10,
                 top: top + 36,
