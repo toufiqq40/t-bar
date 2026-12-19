@@ -73,8 +73,25 @@ jobs:
           using System;
           using System.Runtime.InteropServices;
           public static class NativeUiSmoke {
+            private delegate bool EnumWindowsCallback(IntPtr hwnd, IntPtr lParam);
             [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
             [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr wparam, IntPtr lparam);
+            [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsCallback callback, IntPtr lParam);
+            [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, System.Text.StringBuilder text, int maxCount);
+            public static IntPtr FindVisibleWindow(uint processId, string expectedTitle) {
+              IntPtr found = IntPtr.Zero;
+              EnumWindows((hwnd, _) => {
+                uint owner;
+                GetWindowThreadProcessId(hwnd, out owner);
+                if (owner != processId || !IsWindowVisible(hwnd)) return true;
+                var title = new System.Text.StringBuilder(256);
+                GetWindowText(hwnd, title, title.Capacity);
+                if (title.ToString() == expectedTitle) { found = hwnd; return false; }
+                return true;
+              }, IntPtr.Zero);
+              return found;
+            }
           }
           '@
           $app = $null
@@ -116,6 +133,22 @@ jobs:
             Write-Host ("After close-to-tray working set: {0:N1} MB" -f $trayMb)
             if ($trayMb -gt 30) { throw "After-close working set exceeded 30 MB: $trayMb MB" }
             if (Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue) { throw 'WebView2 process found after closing the launcher' }
+
+            # Exercise the native session HUD through the launcher window's
+            # private UI message, then verify its visible close interaction.
+            [void][NativeUiSmoke]::SendMessage($hwnd, 0x8033, [IntPtr]::Zero, [IntPtr]::Zero)
+            Start-Sleep -Seconds 2
+            $hud = [NativeUiSmoke]::FindVisibleWindow([uint32]$app.Id, 'T-BAR Session HUD')
+            if ($hud -eq [IntPtr]::Zero) { throw 'Native session HUD did not become visible' }
+            $hudMb = (Get-Process -Id $app.Id).WorkingSet64 / 1MB
+            Write-Host ("Native session HUD working set: {0:N1} MB" -f $hudMb)
+            if ($hudMb -gt 30) { throw "Native session HUD working set exceeded 30 MB: $hudMb MB" }
+            [void][NativeUiSmoke]::SendMessage($hud, 0x0100, [IntPtr]27, [IntPtr]::Zero)
+            Start-Sleep -Seconds 2
+            if ([NativeUiSmoke]::IsWindowVisible($hud)) { throw 'Escape did not close the native session HUD' }
+            $app.Refresh()
+            if ($app.HasExited) { throw 'T-BAR exited after closing the native session HUD' }
+            if (Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue) { throw 'WebView2 process found after opening the native session HUD' }
           } catch {
             $diagnostic = ($_ | Out-String).Trim()
             $encoded = $diagnostic.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')

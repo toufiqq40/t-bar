@@ -1,4 +1,4 @@
-# Native UI migration — milestone 5 in progress
+# Native UI migration — final behavior milestone in progress
 
 The Tauri app starts with an empty `app.windows` list. On Windows, its `setup`
 hook creates a standard 980×680 Win32 launcher HWND on Tauri's main thread.
@@ -50,8 +50,9 @@ and tests remain the parity reference.
 
 - JavaScript reference suite: `npm run check` (53 tests passing).
 - Windows CI runs `cargo test`, builds the optimized app, launches it tray-only,
-  re-launches it to verify the native HWND is shown, closes it back to tray, and
-  checks that `msedgewebview2.exe` never appears. It records and gates all three
-  sampled working sets at 30 MB.
+  re-launches it to verify the native HWND is shown, closes it back to tray,
+  opens/closes the native session HUD, and checks that `msedgewebview2.exe` never
+  appears. It records and gates tray, launcher, close-to-tray, and HUD working
+  sets at 30 MB.
 - A local native run and Task Manager verification still require a Windows
   device; the Linux sandbox has no local Rust toolchain or Windows desktop.
