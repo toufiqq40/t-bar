@@ -1,18 +1,20 @@
 # Native UI migration — milestone 1 spike
 
-The Tauri app now starts with an empty `app.windows` list. On Windows, its
-`setup` hook creates a standard 980×680 Win32 launcher HWND on Tauri's main
-thread. The tray menu, single-instance plugin, managed Rust state, and Tauri
-event loop remain in place. Closing the native window hides it; tray activation
-and a second application launch show it again. No WebView is created by this
-spike.
+The Tauri app starts with an empty `app.windows` list. On Windows, its `setup`
+hook creates a standard 980×680 Win32 launcher HWND on Tauri's main thread.
+The tray menu, single-instance plugin, managed Rust state, and Tauri event loop
+remain in place. Closing the native window hides it; tray activation and a
+second application launch show it again. No WebView is created by the native
+launcher host.
 
-This is deliberately only the host spike. The launcher is blank, the overlay
-bar is not ported, and existing frontend sources/tests remain untouched as the
-parity reference. Existing bar-specific Tauri WebView lookups now find no
-window; do not treat game/overlay UI behavior as migrated. The existing UI must
-not be considered feature-complete until later milestones implement the native
-screens and wire their actions/events.
+The launcher currently renders a basic GDI game grid, sorts running/recent/high
+playtime games first, displays playtime, and launches a game when its tile is
+clicked. This is a functional migration slice, not visual parity: Direct2D /
+DirectWrite styling, logos, running indicators, keyboard navigation, event-bus
+refresh, add/edit flows, settings, and the overlay bar are still pending. The
+existing `src/` frontend and tests remain the parity reference. Bar-specific
+Tauri WebView lookups have no corresponding window yet; do not consider
+bar/gameplay overlay behavior migrated.
 
 ## Validation status
 

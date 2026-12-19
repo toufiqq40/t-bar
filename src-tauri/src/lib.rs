@@ -726,7 +726,7 @@ pub fn run() {
 
             #[cfg(target_os = "windows")]
             {
-                native_window::create().map_err(std::io::Error::other)?;
+                native_window::create(app.handle().clone()).map_err(std::io::Error::other)?;
                 if !start_minimized {
                     native_window::show();
                 }
