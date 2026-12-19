@@ -41,10 +41,14 @@ confirmation. Mouse, keyboard, and gamepad navigation share the same action
 handlers; process operations run away from the UI thread. Target selection is
 kept consistent with the launcher's running/recent/high-playtime ordering.
 
-This completes the native behavior slice, but not full visual parity: tile,
-form, and HUD drawing still use GDI/GDI+, while Direct2D/DirectWrite parity and
-additional end-to-end interaction coverage remain. The existing `src/` frontend
-and tests remain the parity reference.
+The native behavior slice is complete. The launcher now also uses a dark
+blue gradient wash, rounded tile surfaces, and subdued outlined action pills to
+bring its GDI rendering closer to the frontend palette. This is a first visual
+parity pass, not a claim of full parity: the launcher still paints through GDI,
+forms use standard Win32 controls, and the HUD still uses GDI. Direct2D/
+DirectWrite rendering, exact typography/layout matching, and screenshot-based
+comparison remain outstanding. The existing `src/` frontend and tests remain
+the parity reference.
 
 ## Validation status
 
