@@ -48,19 +48,56 @@ const REPEAT_DELAY_MS: u64 = 190;
 /// input is happening. A fresh press always forces an immediate check.
 const FOCUS_RECHECK_MS: u64 = 250;
 
+/// How a loaded XInput module is probed. Ordinal 100 is the undocumented
+/// export that also reports the Guide button; the documented
+/// `XInputGetState` export never does, but it preserves ordinary
+/// controller navigation inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XInputProbe {
+    Ordinal(usize),
+    Name(&'static [u8]),
+}
+
+const XINPUT_PROBES: [XInputProbe; 2] = [
+    XInputProbe::Ordinal(100),
+    XInputProbe::Name(b"XInputGetState\0"),
+];
+
+/// Resolves an XInput entry point from a loaded module, preferring the
+/// hidden ordinal and falling back to the documented export so controller
+/// navigation keeps working when only the documented API is available.
+fn resolve_xinput(
+    lookup: impl Fn(XInputProbe) -> Option<*const c_void>,
+) -> Option<XInputGetStateExFn> {
+    for probe in XINPUT_PROBES {
+        if let Some(proc) = lookup(probe) {
+            // Both exports share the (u32, *mut XInputState) -> u32 signature.
+            return Some(unsafe { std::mem::transmute(proc) });
+        }
+    }
+    None
+}
+
 fn load_xinput_get_state_ex() -> Option<XInputGetStateExFn> {
     let dlls = ["xinput1_4.dll", "xinput1_3.dll"];
     for dll in dlls {
         let wide: Vec<u16> = dll.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            let hmod = LoadLibraryW(wide.as_ptr());
-            if hmod.is_null() {
-                continue;
+        let hmod = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if hmod.is_null() {
+            continue;
+        }
+        let resolved = resolve_xinput(|probe| unsafe {
+            match probe {
+                XInputProbe::Ordinal(ordinal) => {
+                    GetProcAddress(hmod, ordinal as *const u8).map(|proc| proc as *const c_void)
+                }
+                XInputProbe::Name(name) => {
+                    GetProcAddress(hmod, name.as_ptr()).map(|proc| proc as *const c_void)
+                }
             }
-            if let Some(proc) = GetProcAddress(hmod, 100usize as *const u8) {
-                let func: XInputGetStateExFn = std::mem::transmute(proc as *const c_void);
-                return Some(func);
-            }
+        });
+        if resolved.is_some() {
+            return resolved;
         }
     }
     None
@@ -116,6 +153,9 @@ fn read_pad(get_state_ex: XInputGetStateExFn) -> ([bool; 4], bool, bool, bool, b
 pub fn spawn_gamepad_listener(app: AppHandle) {
     thread::spawn(move || {
         let Some(get_state_ex) = load_xinput_get_state_ex() else {
+            // Not silent: without an entry point the whole controller
+            // listener would otherwise just never appear to start.
+            eprintln!("Gamepad navigation is unavailable: no usable XInput entry point was found.");
             return;
         };
 
@@ -246,4 +286,60 @@ pub fn spawn_gamepad_listener(app: AppHandle) {
             thread::sleep(Duration::from_millis(sleep_ms));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "system" fn stub_get_state(_user_index: u32, _state: *mut XInputState) -> u32 {
+        42
+    }
+
+    fn stub_ptr() -> *const c_void {
+        stub_get_state as XInputGetStateExFn as *const c_void
+    }
+
+    #[test]
+    fn prefers_the_hidden_ordinal_so_the_guide_button_stays_available() {
+        let mut probes = Vec::new();
+        let resolved = resolve_xinput(|probe| {
+            probes.push(probe);
+            Some(stub_ptr())
+        });
+        assert!(resolved.is_some());
+        assert_eq!(
+            probes,
+            vec![XInputProbe::Ordinal(100)],
+            "the Guide-button ordinal must be probed first"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_the_documented_export_when_the_ordinal_is_missing() {
+        let mut probes = Vec::new();
+        let resolved = resolve_xinput(|probe| {
+            probes.push(probe);
+            match probe {
+                XInputProbe::Ordinal(_) => None,
+                XInputProbe::Name(_) => Some(stub_ptr()),
+            }
+        });
+        let resolved = resolved.expect("navigation must survive without the hidden ordinal");
+        assert_eq!(probes.len(), 2, "both probes must be attempted");
+        let mut state = XInputState::default();
+        assert_eq!(
+            unsafe { resolved(0, &mut state) },
+            42,
+            "the fallback entry point must be callable"
+        );
+    }
+
+    #[test]
+    fn gives_up_only_when_no_export_resolves() {
+        assert!(
+            resolve_xinput(|_| None).is_none(),
+            "without any export the listener reports unavailability instead of panicking"
+        );
+    }
 }

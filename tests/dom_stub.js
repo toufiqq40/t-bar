@@ -217,6 +217,13 @@ export function installBarStub({ games, session, overlay = { rtss_running: true,
             case "exit_overlay_tools":
               return { rtss_running: true, owned_running: false };
             case "toggle_rtss_osd":
+              if (state.osdTogglePending) {
+                // Lets tests hold a toggle "in flight" to exercise the
+                // frontend's rapid-repeat guard.
+                return new Promise((resolve) => {
+                  state.resolveOsdToggle = resolve;
+                });
+              }
               return false;
             case "force_kill_game":
               state.session = { running: false, game_id: null, game_name: null, elapsed_seconds: 0 };

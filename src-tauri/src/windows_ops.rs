@@ -876,8 +876,16 @@ fn send_single_key(vk: u16, flags: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Serializes entire Ctrl+Q sequences so two rapid toggles cannot
+/// interleave their key-down and key-up events.
+#[cfg(target_os = "windows")]
+static CTRL_Q_SEQUENCE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(target_os = "windows")]
 pub fn send_ctrl_q() -> Result<(), String> {
+    let _sequence = CTRL_Q_SEQUENCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let vk_q = b'Q' as u16;
     send_single_key(VK_CONTROL, 0)?;
     let mut first_error = None;

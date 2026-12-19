@@ -40,6 +40,7 @@ const IDLE_SESSION = { running: false, game_id: null, game_name: null, elapsed_s
 let activeSession = { ...IDLE_SESSION };
 let overlayStatus = { rtss_running: false, owned_running: false };
 let osdOn = true;
+let osdToggleInFlight = false;
 let refreshGeneration = 0;
 let statusGeneration = 0;
 let statusPollInFlight = false;
@@ -641,12 +642,18 @@ async function activateItem(el) {
       reportError(err);
     }
   } else if (action === "osd") {
+    // One toggle at a time: rapid repeats must not stack IPC calls or
+    // interleave the backend's key sequence.
+    if (osdToggleInFlight) return;
+    osdToggleInFlight = true;
     playCue("select");
     try {
       osdOn = await invoke("toggle_rtss_osd");
       updateActionPills();
     } catch (err) {
       reportError(err);
+    } finally {
+      osdToggleInFlight = false;
     }
   } else if (action === "exit-tools") {
     playCue("kill");
