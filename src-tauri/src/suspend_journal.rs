@@ -15,7 +15,6 @@
 //! main thread, normal exit) call `recover_from_journal()` too.
 
 use crate::windows_ops::{self, ProcessIdentity, ProcessWaitHandle};
-use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
