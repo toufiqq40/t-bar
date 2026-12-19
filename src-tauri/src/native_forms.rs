@@ -361,7 +361,7 @@ unsafe fn browse(hwnd: HWND, id: u16) {
             if current_name.is_empty() {
                 if let Some(stem) = path.file_stem().and_then(|part| part.to_str()) {
                     let name = wide(stem);
-                    unsafe { SetWindowTextW(GetDlgItem(window as HWND, NAME), name.as_ptr()); }
+                    unsafe { SetWindowTextW(GetDlgItem(window as HWND, NAME as i32), name.as_ptr()); }
                 }
             }
         }
