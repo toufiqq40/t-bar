@@ -7,14 +7,14 @@ use std::sync::OnceLock;
 use tauri::{AppHandle, Manager};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, SetBkMode, SetTextColor,
-    TextOutW, UpdateWindow, COLOR_WINDOW, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, SetBkMode,
+    SetTextColor, TextOutW, UpdateWindow, COLOR_WINDOW, PAINTSTRUCT, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetSystemMetrics, InvalidateRect,
-    RegisterClassW, SetForegroundWindow, ShowWindow, WNDCLASSW, WS_CLIPCHILDREN,
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetSystemMetrics, RegisterClassW,
+    SetForegroundWindow, ShowWindow, WNDCLASSW, WS_CLIPCHILDREN,
     WS_OVERLAPPEDWINDOW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY,
     WM_LBUTTONUP, WM_PAINT,
 };
@@ -134,7 +134,8 @@ fn visible_games() -> Vec<GameEntry> {
     let Some(app) = APP.get() else {
         return Vec::new();
     };
-    let Ok(data) = app.state::<AppState>().data.lock() else {
+    let state = app.state::<AppState>();
+    let Ok(data) = state.data.lock() else {
         return Vec::new();
     };
     let mut games = data.games.clone();
@@ -162,7 +163,7 @@ unsafe fn paint(hwnd: HWND) {
     }
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut client);
-    SetBkMode(hdc, TRANSPARENT);
+    SetBkMode(hdc, TRANSPARENT as i32);
     SetTextColor(hdc, 0x00202020);
     draw_text(hdc, 32, 28, "T-BAR");
     draw_text(hdc, 32, 62, "Your games");
