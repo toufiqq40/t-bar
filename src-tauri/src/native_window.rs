@@ -56,23 +56,45 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match message {
         WM_CLOSE => {
-            ShowWindow(hwnd, SW_HIDE);
+            if crate::native_overlay::is_hud(hwnd) {
+                if let Some(app) = APP.get().cloned() {
+                    crate::native_overlay::close_from_input(app);
+                }
+            } else {
+                ShowWindow(hwnd, SW_HIDE);
+            }
             0
         }
         WM_PAINT => {
-            paint(hwnd);
+            if crate::native_overlay::is_hud(hwnd) {
+                crate::native_overlay::paint(hwnd);
+            } else {
+                paint(hwnd);
+            }
             0
         }
         WM_TIMER | UI_EVENT_MESSAGE => {
-            InvalidateRect(hwnd, std::ptr::null(), 1);
+            if crate::native_overlay::is_hud(hwnd) {
+                crate::native_overlay::tick(hwnd);
+            } else {
+                InvalidateRect(hwnd, std::ptr::null(), 1);
+            }
             0
         }
         WM_KEYDOWN => {
-            navigate(hwnd, wparam as u32);
+            if crate::native_overlay::is_hud(hwnd) {
+                crate::native_overlay::handle_key(wparam as u32);
+            } else {
+                navigate(hwnd, wparam as u32);
+            }
             0
         }
         WM_LBUTTONUP => {
-            if !handle_header_click(hwnd, lparam)
+            if crate::native_overlay::is_hud(hwnd) {
+                if let Some(app) = APP.get().cloned() {
+                    crate::native_overlay::close_from_input(app);
+                }
+            } else if !handle_header_click(hwnd, lparam)
                 && !handle_kill_click(hwnd, lparam)
                 && !handle_edit_click(hwnd, lparam)
             {
@@ -139,6 +161,7 @@ pub fn create(app: AppHandle) -> Result<(), String> {
             return Err("Could not create the native launcher window".into());
         }
         LAUNCHER.store(hwnd as isize, Ordering::Release);
+        crate::native_overlay::create(app.clone(), CLASS_NAME.as_ptr(), instance)?;
         SetTimer(hwnd, 1, 1000, None);
         thread::spawn(move || {
             while let Ok(event) = event_rx.recv() {

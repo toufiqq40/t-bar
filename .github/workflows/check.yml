@@ -81,10 +81,15 @@ jobs:
           try {
             # First instance is tray-only: it creates the hidden native HWND but
             # must not initialize WebView2.
-            $app = Start-Process -FilePath $exe -ArgumentList '--minimized' -PassThru -WindowStyle Hidden
+            $stdoutLog = Join-Path $PWD 'native-app.stdout.log'
+            $stderrLog = Join-Path $PWD 'native-app.stderr.log'
+            $app = Start-Process -FilePath $exe -ArgumentList '--minimized' -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
             Start-Sleep -Seconds 5
             $app.Refresh()
-            if ($app.HasExited) { throw "T-BAR exited during tray-only startup (exit $($app.ExitCode))" }
+            if ($app.HasExited) {
+              $details = Get-Content $stderrLog -Raw -ErrorAction SilentlyContinue
+              throw "T-BAR exited during tray-only startup (exit $($app.ExitCode)): $details"
+            }
             $trayMb = (Get-Process -Id $app.Id).WorkingSet64 / 1MB
             Write-Host ("Tray-only working set: {0:N1} MB" -f $trayMb)
             if ($trayMb -gt 30) { throw "Tray-only working set exceeded 30 MB: $trayMb MB" }
@@ -111,6 +116,11 @@ jobs:
             Write-Host ("After close-to-tray working set: {0:N1} MB" -f $trayMb)
             if ($trayMb -gt 30) { throw "After-close working set exceeded 30 MB: $trayMb MB" }
             if (Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue) { throw 'WebView2 process found after closing the launcher' }
+          } catch {
+            $diagnostic = ($_ | Out-String).Trim()
+            $encoded = $diagnostic.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Host "::error title=Native runtime smoke failure::$encoded"
+            throw
           } finally {
             if ($app -and -not $app.HasExited) { Stop-Process -Id $app.Id -Force }
             Get-Process -Name ps5-launcher -ErrorAction SilentlyContinue | Stop-Process -Force
