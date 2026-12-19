@@ -1,32 +1,25 @@
 //! Native top-center session HUD replacing the WebView bar on Windows.
 
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
-use std::thread;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
-use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect, InvalidateRect,
     SetBkMode, SetTextColor, TextOutW, PAINTSTRUCT, TRANSPARENT,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetSystemMetrics, RegisterClassW, SetForegroundWindow,
-    SetTimer, ShowWindow, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, SW_HIDE,
-    SW_SHOW, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_PAINT, WM_TIMER,
-    SM_CXSCREEN,
+    GetSystemMetrics, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW, SM_CXSCREEN,
 };
 
 use crate::process_mgr::ProcessManager;
-use crate::state::{AppState, UiEvent};
+use crate::state::AppState;
 
 const WIDTH: i32 = 520;
 const HEIGHT: i32 = 128;
-const CLASS: [u16; 19] = [78, 97, 116, 105, 118, 101, 83, 101, 115, 115, 105, 111, 110, 72, 117, 100, 0, 0, 0];
-const UI_EVENT_MESSAGE: u32 = WM_APP + 0x32;
 const SESSION_GRACE: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
@@ -47,34 +40,16 @@ fn badge_state() -> &'static Mutex<BadgeState> {
     BADGE.get_or_init(|| Mutex::new(BadgeState::default()))
 }
 
-pub fn create(app: AppHandle) -> Result<(), String> {
-    let _ = APP.set(app.clone());
-    let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
-    if instance.is_null() {
-        return Err("Could not obtain module handle for native session HUD".into());
-    }
-    let class = WNDCLASSW {
-        style: 0,
-        lpfnWndProc: Some(window_proc),
-        cbClsExtra: 0,
-        cbWndExtra: 0,
-        hInstance: instance,
-        hIcon: std::ptr::null_mut(),
-        hCursor: std::ptr::null_mut(),
-        hbrBackground: unsafe { CreateSolidBrush(0x00100A07) },
-        lpszMenuName: std::ptr::null(),
-        lpszClassName: CLASS.as_ptr(),
-    };
-    if unsafe { RegisterClassW(&class) } == 0 {
-        return Err("Could not register native session HUD window class".into());
-    }
+pub fn create(app: AppHandle, class_name: *const u16, instance: HINSTANCE) -> Result<(), String> {
+    let _ = APP.set(app);
     let x = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - WIDTH) / 2;
     let hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            CLASS.as_ptr(),
+        windows_sys::Win32::UI::WindowsAndMessaging::CreateWindowExW(
+            windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST
+                | windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW,
+            class_name,
             wide("T-BAR Session HUD").as_ptr(),
-            WS_POPUP,
+            windows_sys::Win32::UI::WindowsAndMessaging::WS_POPUP,
             x.max(0),
             12,
             WIDTH,
@@ -86,25 +61,10 @@ pub fn create(app: AppHandle) -> Result<(), String> {
         )
     };
     if hwnd.is_null() {
-        return Err(format!("Could not create native session HUD (Win32 error {})", unsafe { GetLastError() }));
+        return Err("Could not create native session HUD".into());
     }
     WINDOW.store(hwnd as isize, Ordering::Release);
-    unsafe { SetTimer(hwnd, 1, 1000, None) };
-
-    let (event_tx, event_rx) = mpsc::channel();
-    app.state::<AppState>()
-        .ui_listeners
-        .lock()
-        .map_err(|error| error.to_string())?
-        .push(event_tx);
-    thread::spawn(move || {
-        while event_rx.recv().is_ok() {
-            let hwnd = window();
-            if !hwnd.is_null() {
-                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, UI_EVENT_MESSAGE, 0, 0) };
-            }
-        }
-    });
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(hwnd, 1, 1000, None) };
     Ok(())
 }
 
@@ -144,45 +104,26 @@ fn window() -> HWND {
     WINDOW.load(Ordering::Acquire) as HWND
 }
 
-unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match message {
-        WM_CLOSE => {
-            if let Some(app) = APP.get().cloned() {
-                close_from_input(app);
-            } else {
-                ShowWindow(hwnd, SW_HIDE);
-            }
-            0
+pub fn is_hud(hwnd: HWND) -> bool {
+    !hwnd.is_null() && window() == hwnd
+}
+
+pub fn handle_key(key: u32) {
+    if key == VK_ESCAPE as u32 {
+        if let Some(app) = APP.get().cloned() {
+            close_from_input(app);
         }
-        WM_KEYDOWN if wparam as u32 == VK_ESCAPE as u32 => {
-            if let Some(app) = APP.get().cloned() {
-                close_from_input(app);
-            }
-            0
+    }
+}
+
+pub fn tick(hwnd: HWND) {
+    update_session_state();
+    if session_grace_expired() && is_visible() {
+        if let Some(app) = APP.get().cloned() {
+            close_from_input(app);
         }
-        WM_LBUTTONUP => {
-            if let Some(app) = APP.get().cloned() {
-                close_from_input(app);
-            }
-            0
-        }
-        WM_TIMER | UI_EVENT_MESSAGE => {
-            update_session_state();
-            if session_grace_expired() && is_visible() {
-                if let Some(app) = APP.get().cloned() {
-                    close_from_input(app);
-                }
-            } else {
-                InvalidateRect(hwnd, std::ptr::null(), 1);
-            }
-            0
-        }
-        WM_PAINT => {
-            paint(hwnd);
-            0
-        }
-        WM_DESTROY => 0,
-        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    } else {
+        unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
     }
 }
 
@@ -234,7 +175,7 @@ fn session_grace_expired() -> bool {
         .is_some_and(|ended| ended.elapsed() >= SESSION_GRACE)
 }
 
-unsafe fn paint(hwnd: HWND) {
+pub unsafe fn paint(hwnd: HWND) {
     let mut paint: PAINTSTRUCT = std::mem::zeroed();
     let hdc = BeginPaint(hwnd, &mut paint);
     if hdc.is_null() { return; }
