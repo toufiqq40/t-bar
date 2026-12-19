@@ -166,6 +166,133 @@ test("canceling during icon extraction cannot save values from a different modal
   assert.equal(app.get("saveGameBtn").disabled, false);
 });
 
+// A native file dialog can outlive the modal that opened it. Completing it
+// after cancel + reopen must not write into the newly opened form.
+test("a Browse Executable dialog left open cannot write into a reopened modal", async () => {
+  const app = await boot();
+  let resolvePicker;
+  app.state.selection = new Promise((resolve) => { resolvePicker = resolve; });
+
+  app.get("addGameBtn").handlers.click();
+  const browse = app.get("browseExeBtn").handlers.click();
+  app.get("cancelModalBtn").handlers.click();
+  app.edit();
+
+  resolvePicker("C:/stale.exe");
+  await browse;
+
+  assert.equal(app.get("gameExe").value, "C:/old.exe");
+  assert.equal(app.get("gameName").value, "Game");
+  assert.equal(app.get("gameLogo").value, "C:/icon.png");
+});
+
+// The executable picker awaits icon extraction after the dialog closes, so
+// that second yield needs its own generation check.
+test("icon extraction finishing after a modal switch cannot overwrite the new form", async () => {
+  const app = await boot();
+  let resolvePicker;
+  let resolveIcon;
+  app.state.selection = new Promise((resolve) => { resolvePicker = resolve; });
+  app.state.extractIcon = () => new Promise((resolve) => { resolveIcon = resolve; });
+
+  app.get("addGameBtn").handlers.click();
+  const browse = app.get("browseExeBtn").handlers.click();
+
+  resolvePicker("C:/game.exe");
+  for (let i = 0; i < 50 && !resolveIcon; i += 1) await nextFrames(0);
+  assert.ok(resolveIcon, "icon extraction should have started");
+
+  app.get("cancelModalBtn").handlers.click();
+  app.edit();
+  resolveIcon("C:/stale-icon.png");
+  await browse;
+
+  assert.equal(app.get("gameLogo").value, "C:/icon.png");
+});
+
+test("a Browse Logo dialog left open cannot write into a reopened modal", async () => {
+  const app = await boot();
+  let resolvePicker;
+  app.state.selection = new Promise((resolve) => { resolvePicker = resolve; });
+
+  app.get("addGameBtn").handlers.click();
+  const browse = app.get("browseLogoBtn").handlers.click();
+  app.get("cancelModalBtn").handlers.click();
+  app.edit();
+
+  resolvePicker("C:/stale-logo.png");
+  await browse;
+
+  assert.equal(app.get("gameLogo").value, "C:/icon.png");
+});
+
+// The generation guard must only reject stale dialogs, not the normal flow.
+test("browse executable fills the empty form and extracts its icon", async () => {
+  const app = await boot();
+  app.get("addGameBtn").handlers.click();
+  await app.get("browseExeBtn").handlers.click();
+  assert.equal(app.get("gameExe").value, "C:/tools/RTSS.exe");
+  assert.equal(app.get("gameName").value, "RTSS");
+  assert.equal(app.get("gameLogo").value, "C:/new-icon.png");
+});
+
+test("a Browse Tracked Executable dialog left open cannot write into a reopened modal", async () => {
+  const app = await boot();
+  let resolvePicker;
+  app.state.selection = new Promise((resolve) => { resolvePicker = resolve; });
+
+  app.state.data.games[0].tracked_exe_path = "C:/actual.exe";
+  await app.reload();
+  app.get("addGameBtn").handlers.click();
+  const browse = app.get("browseTrackedExeBtn").handlers.click();
+  app.get("cancelModalBtn").handlers.click();
+  app.edit();
+
+  resolvePicker("C:/stale-actual.exe");
+  await browse;
+
+  assert.equal(app.get("gameTrackedExe").value, "C:/actual.exe");
+});
+
+// A rejected dialog.open() must surface as a reported error, not escape the
+// async click handler as an unhandled promise rejection.
+for (const button of ["browseRtssBtn", "browseAfterburnerBtn"]) {
+  test(`${button} reports a rejected dialog instead of leaking it`, async () => {
+    const app = await boot();
+    app.state.selection = Promise.reject(new Error("dialog failed"));
+    await app.get(button).handlers.click();
+    assert.equal(app.alerts.length, 1);
+    assert.match(app.alerts[0], /dialog failed/);
+  });
+}
+
+for (const button of ["browseExeBtn", "browseLogoBtn", "browseTrackedExeBtn"]) {
+  test(`${button} reports a rejected dialog instead of leaking it`, async () => {
+    const app = await boot();
+    app.state.selection = Promise.reject(new Error("dialog failed"));
+    app.get("addGameBtn").handlers.click();
+    await app.get(button).handlers.click();
+    assert.equal(app.alerts.length, 1);
+    assert.match(app.alerts[0], /dialog failed/);
+  });
+}
+
+// The error itself is gated like the write: a dialog that fails after its
+// modal closed must not alert over the next modal.
+test("a rejected dialog after its modal closed stays silent", async () => {
+  const app = await boot();
+  let rejectPicker;
+  app.state.selection = new Promise((_, reject) => { rejectPicker = reject; });
+
+  app.get("addGameBtn").handlers.click();
+  const browse = app.get("browseTrackedExeBtn").handlers.click();
+  app.get("cancelModalBtn").handlers.click();
+  rejectPicker(new Error("dialog failed"));
+  await browse;
+
+  assert.equal(app.alerts.length, 0);
+});
+
 // The dialog plugin's confirm returns a Promise, and a Promise is always
 // truthy — the un-awaited call deleted the game even on Cancel.
 test("canceling the remove dialog keeps the game (async confirm)", async () => {

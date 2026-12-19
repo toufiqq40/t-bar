@@ -286,18 +286,26 @@ async function pickFile(filters) {
 }
 
 document.getElementById("browseAfterburnerBtn").addEventListener("click", async () => {
-  const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
-  if (p) {
-    document.getElementById("setAfterburner").value = p;
-    settingsDirty = true;
+  try {
+    const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
+    if (p) {
+      document.getElementById("setAfterburner").value = p;
+      settingsDirty = true;
+    }
+  } catch (err) {
+    reportError(err);
   }
 });
 
 document.getElementById("browseRtssBtn").addEventListener("click", async () => {
-  const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
-  if (p) {
-    document.getElementById("setRtss").value = p;
-    settingsDirty = true;
+  try {
+    const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
+    if (p) {
+      document.getElementById("setRtss").value = p;
+      settingsDirty = true;
+    }
+  } catch (err) {
+    reportError(err);
   }
 });
 
@@ -354,8 +362,11 @@ document.getElementById("addGameBtn").addEventListener("click", () => openModal(
 document.getElementById("cancelModalBtn").addEventListener("click", closeModal);
 
 document.getElementById("browseExeBtn").addEventListener("click", async () => {
-  const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
-  if (p) {
+  const generation = modalGeneration;
+  try {
+    const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
+    // A dialog left open across cancel/reopen must not write into the new form.
+    if (!p || generation !== modalGeneration) return;
     document.getElementById("gameExe").value = p;
     if (!document.getElementById("gameName").value.trim()) {
       const base = p.split(/[\\/]/).pop().replace(/\.exe$/i, "");
@@ -364,23 +375,36 @@ document.getElementById("browseExeBtn").addEventListener("click", async () => {
     if (!document.getElementById("gameLogo").value.trim()) {
       try {
         const iconPath = await invoke("extract_exe_icon", { exePath: p });
+        // Icon extraction yields a second time; re-check before writing.
+        if (generation !== modalGeneration) return;
         document.getElementById("gameLogo").value = iconPath;
       } catch (err) {
         console.warn("Could not extract the executable icon; using a placeholder.", err);
       }
     }
+  } catch (err) {
+    if (generation === modalGeneration) reportError(err);
   }
 });
 
 document.getElementById("browseLogoBtn").addEventListener("click", async () => {
-  const p = await pickFile([{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "ico"] }]);
-  if (p) document.getElementById("gameLogo").value = p;
+  const generation = modalGeneration;
+  try {
+    const p = await pickFile([{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "ico"] }]);
+    if (p && generation === modalGeneration) document.getElementById("gameLogo").value = p;
+  } catch (err) {
+    if (generation === modalGeneration) reportError(err);
+  }
 });
 
 document.getElementById("browseTrackedExeBtn").addEventListener("click", async () => {
   const generation = modalGeneration;
-  const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
-  if (p && generation === modalGeneration) document.getElementById("gameTrackedExe").value = p;
+  try {
+    const p = await pickFile([{ name: "Executable", extensions: ["exe"] }]);
+    if (p && generation === modalGeneration) document.getElementById("gameTrackedExe").value = p;
+  } catch (err) {
+    if (generation === modalGeneration) reportError(err);
+  }
 });
 
 document.getElementById("saveGameBtn").addEventListener("click", async () => {

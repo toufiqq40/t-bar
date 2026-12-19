@@ -4,6 +4,7 @@ use crate::session_clock::{HandoffTimer, SessionClock};
 use crate::state::{unix_now, AppState, Settings};
 use crate::windows_ops::{self, ProcessIdentity, ProcessWaitHandle};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +18,12 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 const FINALIZE_ATTEMPTS: usize = 3;
 const HANDOFF_POLL: Duration = Duration::from_millis(200);
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(120);
+/// Transient try_wait failures are retried inside one tick with a bounded
+/// backoff before the monitor falls back to its next poll.
+const TRY_WAIT_ATTEMPTS: u32 = 4;
+const TRY_WAIT_BACKOFF: Duration = Duration::from_millis(150);
+/// Delay between attempts when a lost wait handle must be re-established.
+const REOPEN_BACKOFF: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveSessionInfo {
@@ -461,12 +468,114 @@ fn handoff_if_ready(
     Ok(result)
 }
 
+/// A single attempt to observe the tracked game through its wait handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WaitStep {
+    /// The process exited.
+    Exited,
+    /// Still running; keep waiting.
+    Running,
+    /// The wait handle failed; monitoring must be re-established from the
+    /// tracked identity before waiting again.
+    Lost(String),
+}
+
+/// The result of re-establishing monitoring from the tracked identity.
+#[derive(Debug)]
+enum Reopen<H> {
+    /// A wait on the same tracked identity is available again.
+    Restored(H),
+    /// The tracked identity (PID + creation time) no longer exists, so the
+    /// game exited.
+    IdentityGone,
+    /// The session itself is gone; Force Kill or a switch owns finalization.
+    SessionGone,
+}
+
+/// Why the monitoring driver stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchStop {
+    /// The process is confirmed exited; the caller must finalize.
+    Exited,
+    /// Another operation owns the session; the caller must do nothing.
+    SessionGone,
+}
+
+/// Drives monitoring across wait-handle failures. Every lost handle is
+/// re-established from the tracked identity, and transient re-establishment
+/// failures retry after a backoff with each distinct error reported once.
+/// Monitoring only stops when the process is confirmed exited or the session
+/// itself disappears — never because of a transient error.
+fn drive_tracked_wait<H>(
+    mut handle: H,
+    mut step: impl FnMut(&H) -> WaitStep,
+    mut reestablish: impl FnMut() -> Result<Reopen<H>, String>,
+    mut on_error: impl FnMut(&str),
+    backoff: Duration,
+) -> WatchStop {
+    let mut reported: HashSet<String> = HashSet::new();
+    loop {
+        match step(&handle) {
+            WaitStep::Exited => return WatchStop::Exited,
+            WaitStep::Running => {}
+            WaitStep::Lost(error) => {
+                if reported.insert(error.clone()) {
+                    on_error(&error);
+                }
+                loop {
+                    match reestablish() {
+                        Ok(Reopen::Restored(restored)) => {
+                            handle = restored;
+                            break;
+                        }
+                        Ok(Reopen::IdentityGone) => return WatchStop::Exited,
+                        Ok(Reopen::SessionGone) => return WatchStop::SessionGone,
+                        Err(error) => {
+                            if reported.insert(error.clone()) {
+                                on_error(&error);
+                            }
+                            thread::sleep(backoff);
+                        }
+                    }
+                }
+                // Rate-limit a handle that fails again immediately.
+                thread::sleep(backoff);
+            }
+        }
+    }
+}
+
+/// Retries a transient status probe with a bounded backoff so a single
+/// failed try_wait cannot silently stop the monitor. Returns the first
+/// successful probe or the last error once `attempts` are exhausted.
+fn probe_with_backoff(
+    mut probe: impl FnMut() -> Result<bool, String>,
+    attempts: u32,
+    backoff: Duration,
+) -> Result<bool, String> {
+    let attempts = attempts.max(1);
+    let mut last_error = None;
+    for attempt in 0..attempts {
+        match probe() {
+            Ok(exited) => return Ok(exited),
+            Err(error) => {
+                last_error = Some(error);
+                if attempt + 1 < attempts {
+                    thread::sleep(backoff);
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "The process status probe failed.".to_string()))
+}
+
 /// A bootstrap may exit before its game appears. Keep the session alive while
 /// looking for the configured executable, then wait for that process, not the
 /// launcher. A failed handoff is reported rather than silently ending playtime.
 fn monitor_handoff(app: &AppHandle, session_id: u64, mut child: Child) {
     let mut deadline = HandoffTimer::new(Instant::now());
     let mut last_error = None;
+    let mut last_probe_error: Option<String> = None;
     loop {
         thread::sleep(HANDOFF_POLL);
         let pm = app.state::<ProcessManager>();
@@ -490,16 +599,9 @@ fn monitor_handoff(app: &AppHandle, session_id: u64, mut child: Child) {
                 thread::spawn(move || {
                     let _ = child.wait();
                 });
-                match wait.wait(Duration::MAX) {
-                    Ok(true) => finalize_with_retry(app, session_id),
-                    Ok(false) => emit_error(app, "The actual-game wait unexpectedly timed out."),
-                    Err(e) => emit_error(
-                        app,
-                        format!(
-                            "Lost track of the actual game: {e}. Use Force Kill to reconcile it."
-                        ),
-                    ),
-                }
+                // A failed wait re-establishes monitoring from the tracked
+                // identity instead of leaving the session unmonitored.
+                wait_for_actual_game(app, session_id, wait);
                 return;
             }
             Ok(None) => {}
@@ -524,14 +626,29 @@ fn monitor_handoff(app: &AppHandle, session_id: u64, mut child: Child) {
             return;
         }
         let now = Instant::now();
-        let launcher_exited = match child.try_wait() {
-            Ok(status) => status.is_some(),
-            Err(e) => {
-                emit_error(
-                    app,
-                    format!("Could not monitor the launcher: {e}. Use Force Kill to reconcile it."),
+        // Transient probe failures are retried inside probe_with_backoff; if
+        // they persist, skip this tick's deadline check and try again on the
+        // next tick instead of abandoning the session.
+        let launcher_exited = match probe_with_backoff(
+            || {
+                child
+                    .try_wait()
+                    .map(|status| status.is_some())
+                    .map_err(|e| e.to_string())
+            },
+            TRY_WAIT_ATTEMPTS,
+            TRY_WAIT_BACKOFF,
+        ) {
+            Ok(exited) => exited,
+            Err(error) => {
+                let message = format!(
+                    "Could not monitor the launcher: {error}. T-BAR keeps retrying; use Force Kill if this continues."
                 );
-                return;
+                if last_probe_error.as_deref() != Some(message.as_str()) {
+                    last_probe_error = Some(message.clone());
+                    emit_error(app, message);
+                }
+                continue;
             }
         };
         if deadline.expired_at(now, launcher_exited, suspended, HANDOFF_TIMEOUT) {
@@ -562,6 +679,60 @@ fn monitor_handoff(app: &AppHandle, session_id: u64, mut child: Child) {
                 }
             }
         }
+    }
+}
+
+/// Re-opens a wait on the session's tracked game identity. The identity is
+/// PID plus creation time, so a recycled PID is never mistaken for our game.
+fn reestablish_actual_game_wait(
+    app: &AppHandle,
+    session_id: u64,
+) -> Result<Reopen<ProcessWaitHandle>, String> {
+    let pm = app.state::<ProcessManager>();
+    let _lifecycle = pm.lifecycle.lock().map_err(|e| e.to_string())?;
+    let current = pm.current.lock().map_err(|e| e.to_string())?;
+    let Some(game) = current
+        .as_ref()
+        .filter(|game| game.session_id == session_id && !game.exited)
+    else {
+        // Force Kill or a switch already owns finalization.
+        return Ok(Reopen::SessionGone);
+    };
+    match ProcessWaitHandle::open(game.identity) {
+        Ok(Some(wait)) => Ok(Reopen::Restored(wait)),
+        // The tracked identity no longer exists: the game exited.
+        Ok(None) => Ok(Reopen::IdentityGone),
+        Err(error) => Err(format!(
+            "Could not re-establish monitoring for the actual game: {error}"
+        )),
+    }
+}
+
+/// Blocks until the tracked game exits. A failed wait handle is
+/// re-established from the session's tracked identity (PID + creation time,
+/// never the PID alone), so a transient error cannot leave the session
+/// unmonitored. Returns only when the process is confirmed exited or the
+/// session itself is gone.
+fn wait_for_actual_game(app: &AppHandle, session_id: u64, wait: ProcessWaitHandle) {
+    let stop = drive_tracked_wait(
+        wait,
+        |wait| match wait.wait(Duration::MAX) {
+            Ok(true) => WaitStep::Exited,
+            // Duration::MAX cannot time out; if it ever reports one, keep
+            // waiting rather than abandoning the session.
+            Ok(false) => WaitStep::Running,
+            Err(error) => WaitStep::Lost(format!(
+                "Lost track of the actual game: {error}. Re-establishing monitoring from its process identity."
+            )),
+        },
+        || reestablish_actual_game_wait(app, session_id),
+        |message| emit_error(app, message),
+        REOPEN_BACKOFF,
+    );
+    match stop {
+        WatchStop::Exited => finalize_with_retry(app, session_id),
+        // Force Kill or a switch already owns finalization.
+        WatchStop::SessionGone => {}
     }
 }
 
@@ -682,15 +853,11 @@ pub fn detect_and_attach_running_game(app: &AppHandle) -> Result<(), String> {
     ensure_overlay_tools(app, &data.settings);
     let _ = app.emit("game-state-changed", info);
 
-    let pid = identity.pid;
     let app_clone = app.clone();
-    thread::spawn(move || match wait_handle.wait(Duration::MAX) {
-        Ok(true) => finalize_with_retry(&app_clone, session_id),
-        Ok(false) => emit_error(&app_clone, "The game wait unexpectedly timed out."),
-        Err(e) => emit_error(
-            &app_clone,
-            format!("Lost track of attached game process {pid}: {e}."),
-        ),
+    // Same recovery as the handoff monitor: a failed wait re-establishes
+    // monitoring from the tracked identity instead of going silent.
+    thread::spawn(move || {
+        wait_for_actual_game(&app_clone, session_id, wait_handle);
     });
     Ok(())
 }
@@ -731,5 +898,192 @@ mod tests {
             .expect("monitor must retain a pinned handle");
         assert!(!monitor_wait.wait(Duration::ZERO).unwrap());
         assert!(game.handoff_wait.is_none());
+    }
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    // --- try_wait failure path ------------------------------------------------
+
+    #[test]
+    fn transient_probe_failures_are_retried_until_one_succeeds() {
+        let calls = Cell::new(0);
+        let result = probe_with_backoff(
+            || {
+                calls.set(calls.get() + 1);
+                if calls.get() < 3 {
+                    Err("access denied".into())
+                } else {
+                    Ok(true)
+                }
+            },
+            4,
+            Duration::ZERO,
+        );
+        assert_eq!(result, Ok(true), "a transient failure must recover");
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn probe_retries_are_bounded_and_report_the_last_error() {
+        let calls = Cell::new(0);
+        let error = probe_with_backoff(
+            || {
+                calls.set(calls.get() + 1);
+                Err("still broken".into())
+            },
+            3,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(calls.get(), 3, "retries must be bounded");
+        assert!(error.contains("still broken"), "{error}");
+    }
+
+    #[test]
+    fn a_healthy_probe_is_not_delayed_by_the_backoff() {
+        let calls = Cell::new(0);
+        let result = probe_with_backoff(
+            || {
+                calls.set(calls.get() + 1);
+                Ok(false)
+            },
+            4,
+            Duration::from_secs(60),
+        );
+        assert_eq!(result, Ok(false));
+        assert_eq!(calls.get(), 1, "success must not sleep through the backoff");
+    }
+
+    // --- wait-handle failure path ---------------------------------------------
+
+    /// The core regression: a lost wait handle must lead to re-establishment
+    /// from the tracked identity, not to an abandoned, unmonitored session.
+    #[test]
+    fn a_lost_wait_handle_re_establishes_monitoring_instead_of_abandoning_the_session() {
+        let mut steps = vec![
+            WaitStep::Lost("handle failed".into()),
+            WaitStep::Running,
+            WaitStep::Exited,
+        ]
+        .into_iter();
+        let mut reopens = 0;
+        let mut reports = Vec::new();
+        let stop = drive_tracked_wait(
+            "handle",
+            |_| steps.next().unwrap_or(WaitStep::Exited),
+            || {
+                reopens += 1;
+                Ok(Reopen::Restored("handle"))
+            },
+            |message| reports.push(message.to_string()),
+            Duration::ZERO,
+        );
+        assert_eq!(stop, WatchStop::Exited);
+        assert_eq!(reopens, 1, "the wait must be re-established exactly once");
+        assert_eq!(reports, vec!["handle failed".to_string()]);
+    }
+
+    #[test]
+    fn repeated_identical_failures_are_reported_once() {
+        let mut steps = vec![
+            WaitStep::Lost("same failure".into()),
+            WaitStep::Lost("same failure".into()),
+            WaitStep::Exited,
+        ]
+        .into_iter();
+        let mut reopens = 0;
+        let mut reports = Vec::new();
+        let stop = drive_tracked_wait(
+            "handle",
+            |_| steps.next().unwrap_or(WaitStep::Exited),
+            || {
+                reopens += 1;
+                Ok(Reopen::Restored("handle"))
+            },
+            |message| reports.push(message.to_string()),
+            Duration::ZERO,
+        );
+        assert_eq!(stop, WatchStop::Exited);
+        assert_eq!(reopens, 2);
+        assert_eq!(
+            reports.len(),
+            1,
+            "the same error must not flood the user"
+        );
+    }
+
+    /// Transient re-establishment failures retry until they recover: the
+    /// session never becomes permanently unmonitored.
+    #[test]
+    fn transient_re_establishment_failures_retry_until_recovery() {
+        let mut steps = vec![WaitStep::Lost("wait failed".into()), WaitStep::Exited].into_iter();
+        let mut attempts = 0;
+        let mut reports = Vec::new();
+        let stop = drive_tracked_wait(
+            "handle",
+            |_| steps.next().unwrap_or(WaitStep::Exited),
+            || {
+                attempts += 1;
+                if attempts < 50 {
+                    Err("process query denied".into())
+                } else {
+                    Ok(Reopen::Restored("handle"))
+                }
+            },
+            |message| reports.push(message.to_string()),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            stop,
+            WatchStop::Exited,
+            "monitoring must recover instead of giving up"
+        );
+        assert_eq!(attempts, 50);
+        assert_eq!(
+            reports,
+            vec![
+                "wait failed".to_string(),
+                "process query denied".to_string()
+            ],
+            "each distinct failure is reported exactly once"
+        );
+    }
+
+    #[test]
+    fn a_vanished_identity_is_treated_as_a_confirmed_exit() {
+        let mut steps = vec![WaitStep::Lost("handle failed".into())].into_iter();
+        let stop = drive_tracked_wait(
+            "handle",
+            |_| steps.next().unwrap_or(WaitStep::Exited),
+            || Ok(Reopen::IdentityGone),
+            |_| {},
+            Duration::ZERO,
+        );
+        assert_eq!(
+            stop,
+            WatchStop::Exited,
+            "a gone PID-plus-creation-time identity means the game exited"
+        );
+    }
+
+    #[test]
+    fn a_gone_session_stops_without_touching_finalization() {
+        let mut steps = vec![WaitStep::Lost("handle failed".into())].into_iter();
+        let stop = drive_tracked_wait(
+            "handle",
+            |_| steps.next().unwrap_or(WaitStep::Exited),
+            || Ok(Reopen::SessionGone),
+            |_| {},
+            Duration::ZERO,
+        );
+        assert_eq!(
+            stop,
+            WatchStop::SessionGone,
+            "Force Kill or a switch owns the session; the driver must not finalize"
+        );
     }
 }
