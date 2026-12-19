@@ -403,4 +403,11 @@ mod tests {
         assert_eq!(parse_playtime("", "0", 0), Err("Enter a valid playtime in hours."));
         assert_eq!(parse_playtime("-1", "0", 0), Err("Playtime must be a non-negative number of hours."));
     }
+
+    #[test]
+    fn rejects_nan_infinity_and_values_outside_safe_integer_range() {
+        assert!(parse_playtime("NaN", "0", 0).is_err());
+        assert!(parse_playtime("inf", "0", 0).is_err());
+        assert!(parse_playtime("2501999792983", "0", 0).is_err());
+    }
 }
