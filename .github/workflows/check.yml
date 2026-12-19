@@ -51,8 +51,11 @@ jobs:
           node --input-type=module -e '
             import fs from "node:fs";
             if (fs.existsSync("rust-test-output.log")) {
-              const output = fs.readFileSync("rust-test-output.log", "utf8").slice(-14000);
-              const escaped = output.replace(/%/g, "%25").replace(/\\r/g, "%0D").replace(/\\n/g, "%0A");
+              const output = fs.readFileSync("rust-test-output.log", "utf8").replace(new RegExp(String.fromCharCode(27) + "\\[[0-9;]*m", "g"), "");
+              const lines = output.split(/\r?\n/);
+              const diagnostics = lines.filter(line => /error(?:\[|:)|failed|could not compile|aborting|panicked|linker/i.test(line));
+              const excerpt = (diagnostics.length ? diagnostics : lines.slice(-80)).join("\n").slice(-12000);
+              const escaped = excerpt.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
               console.log("::error title=Rust test output::" + escaped);
             }
           '
