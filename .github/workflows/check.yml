@@ -134,9 +134,10 @@ jobs:
             if ($trayMb -gt 30) { throw "After-close working set exceeded 30 MB: $trayMb MB" }
             if (Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue) { throw 'WebView2 process found after closing the launcher' }
 
-            # Exercise the native session HUD through the launcher window's
-            # private UI message, then verify its visible close interaction.
-            [void][NativeUiSmoke]::SendMessage($hwnd, 0x8033, [IntPtr]::Zero, [IntPtr]::Zero)
+            # A second-instance request toggles the native HUD without showing
+            # a WebView, matching the tray/controller activation path.
+            $hudRequest = Start-Process -FilePath $exe -ArgumentList '--show-native-hud' -PassThru -WindowStyle Hidden
+            try { Wait-Process -Id $hudRequest.Id -Timeout 15 } catch { }
             Start-Sleep -Seconds 2
             $hud = [NativeUiSmoke]::FindVisibleWindow([uint32]$app.Id, 'T-BAR Session HUD')
             if ($hud -eq [IntPtr]::Zero) { throw 'Native session HUD did not become visible' }

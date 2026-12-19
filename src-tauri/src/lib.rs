@@ -728,8 +728,12 @@ pub fn run() {
         .manage(app_state)
         .manage(OverlayManager::new())
         .manage(ProcessManager::new())
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            open_main_window(app);
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if args.iter().any(|argument| argument == "--show-native-hud") {
+                toggle_bar(app);
+            } else {
+                open_main_window(app);
+            }
         }))
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {

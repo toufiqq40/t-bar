@@ -47,7 +47,6 @@ static KILL_ARMED: AtomicBool = AtomicBool::new(false);
 static IN_FLIGHT_LAUNCHES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static LAST_ERROR: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
 const UI_EVENT_MESSAGE: u32 = WM_APP + 0x31;
-const TOGGLE_NATIVE_OVERLAY_MESSAGE: u32 = WM_APP + 0x33;
 
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
@@ -71,12 +70,6 @@ unsafe extern "system" fn window_proc(
                 crate::native_overlay::paint(hwnd);
             } else {
                 paint(hwnd);
-            }
-            0
-        }
-        TOGGLE_NATIVE_OVERLAY_MESSAGE if !crate::native_overlay::is_hud(hwnd) => {
-            if let Some(app) = APP.get() {
-                crate::toggle_bar(app);
             }
             0
         }
