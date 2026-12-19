@@ -199,7 +199,11 @@ fn resume_bootstrap(app: &AppHandle, game: &mut RunningGame) -> Result<(), Strin
 }
 
 fn emit_error(app: &AppHandle, message: impl Into<String>) {
-    let _ = app.emit("app-error", message.into());
+    let message = message.into();
+    // Also log: the bar window may be closed when an error fires, and a
+    // silent app-error made failures like a stuck session invisible.
+    eprintln!("{message}");
+    let _ = app.emit("app-error", message);
 }
 
 fn data_snapshot(app: &AppHandle) -> Result<crate::state::LauncherData, String> {
@@ -240,14 +244,21 @@ fn finalize_locked(app: &AppHandle, pm: &ProcessManager, session_id: u64) -> Res
         // The session's game process is finished (exited or killed): drop
         // its journal entry only once the process is confirmed gone. A
         // still-living identity keeps its entry for a later recovery.
+        // Best-effort: a transient query failure must never block saving
+        // playtime — the entry simply stays for startup recovery.
         let identity = game.identity;
-        match ProcessWaitHandle::open(identity)? {
-            None => journal_remove(app, identity),
-            Some(wait) => {
-                if wait.wait(Duration::ZERO)? {
-                    journal_remove(app, identity);
-                }
-            }
+        match ProcessWaitHandle::open(identity) {
+            Ok(None) => journal_remove(app, identity),
+            Ok(Some(wait)) => match wait.wait(Duration::ZERO) {
+                Ok(true) => journal_remove(app, identity),
+                Ok(false) => {}
+                Err(e) => eprintln!(
+                    "Could not confirm the game exited for the suspend journal: {e}"
+                ),
+            },
+            Err(e) => eprintln!(
+                "Could not confirm the game exited for the suspend journal: {e}"
+            ),
         }
         game.clock.finish_at(Instant::now());
         (game.game_id.clone(), game.clock.elapsed().as_secs())
@@ -301,13 +312,17 @@ fn schedule_overlay_cleanup(app: &AppHandle) {
             }
         }
 
-        if let Err(e) = overlay.close_owned() {
-            emit_error(&app_clone, e);
-        }
-        let status = data_snapshot(&app_clone).and_then(|data| overlay.status(&data.settings));
-        match status {
-            Ok(status) => {
-                let _ = app_clone.emit("overlay-status-changed", status);
+        match data_snapshot(&app_clone) {
+            Ok(data) => {
+                if let Err(e) = overlay.close_owned(&data.settings) {
+                    emit_error(&app_clone, e);
+                }
+                match overlay.status(&data.settings) {
+                    Ok(status) => {
+                        let _ = app_clone.emit("overlay-status-changed", status);
+                    }
+                    Err(e) => emit_error(&app_clone, e),
+                }
             }
             Err(e) => emit_error(&app_clone, e),
         }

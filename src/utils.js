@@ -1,6 +1,22 @@
 export function formatHours(seconds) {
   const value = Number(seconds);
-  return `${((Number.isFinite(value) ? value : 0) / 3600).toFixed(1)}h`;
+  const total = Number.isFinite(value) ? value : 0;
+  // Below an hour "0.0h" hides real progress — Game Bar, and shorter
+  // sessions generally, read better in whole minutes.
+  if (total > 0 && total < 3600) {
+    return `${Math.max(1, Math.floor(total / 60))}m`;
+  }
+  return `${(total / 3600).toFixed(1)}h`;
+}
+
+// The session badge lingers for one minute after a game exits — matching
+// the overlay tools' auto-close delay — before it disappears.
+export const SESSION_BADGE_GRACE_MS = 60_000;
+
+export function sessionBadgeVisible(running, endedAt, now) {
+  if (running) return true;
+  if (endedAt === null || endedAt === undefined) return false;
+  return now - endedAt < SESSION_BADGE_GRACE_MS;
 }
 
 export function formatTimerHMS(totalSeconds) {

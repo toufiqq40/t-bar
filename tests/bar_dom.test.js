@@ -216,6 +216,23 @@ test("a null session payload leaves the overlay working", async () => {
     stub.handlers["library-updated"]();
     await nextFrames(200);
     assert.equal(timer.textContent, "Idle");
+    // The badge lingers for one minute after the exit instead of vanishing
+    // mid-read, but it is not a permanent "Idle" chip either.
+    assert.equal(timer.classList.contains("hidden"), false, "grace keeps the badge up");
+    assert.equal(timer.classList.contains("idle"), true);
+  } finally {
+    stub.stopTimers();
+  }
+});
+
+test("the session badge stays hidden when no session ever ran", async () => {
+  const stub = await boot({ session: { running: false, game_id: null, game_name: null, elapsed_seconds: 0 } });
+  try {
+    stub.handlers["bar-opened"]();
+    await nextFrames(150);
+    const timer = stub.registry.get("sessionTimer");
+    assert.equal(timer.textContent, "Idle");
+    assert.equal(timer.classList.contains("hidden"), true, "no session, no badge");
   } finally {
     stub.stopTimers();
   }

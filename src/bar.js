@@ -6,7 +6,7 @@ import {
   sampleIsland,
 } from "./bar_animation.js";
 import { barNavigationTarget, barZoneItems } from "./bar_navigation.js";
-import { formatHours, formatTimerHMS } from "./utils.js";
+import { formatHours, formatTimerHMS, sessionBadgeVisible } from "./utils.js";
 
 const { invoke, convertFileSrc } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -38,6 +38,8 @@ let appData = {
 
 const IDLE_SESSION = { running: false, game_id: null, game_name: null, elapsed_seconds: 0 };
 let activeSession = { ...IDLE_SESSION };
+// When the running session ended; drives the badge's one-minute linger.
+let sessionEndedAt = null;
 let overlayStatus = { rtss_running: false, owned_running: false };
 let osdOn = true;
 const inFlightActions = new Set();
@@ -80,7 +82,10 @@ let islandCancel = null;
 // A malformed or missing payload must never poison the overlay: everything
 // downstream reads `activeSession.running` on every tick.
 function keepSession(next) {
-  if (next && typeof next === "object") activeSession = next;
+  if (next && typeof next === "object") {
+    if (activeSession.running && !next.running) sessionEndedAt = Date.now();
+    activeSession = next;
+  }
   return activeSession;
 }
 
@@ -328,10 +333,15 @@ function updateStatusStrip() {
   if (timerText !== lastSessionTimer) {
     lastSessionTimer = timerText;
     sessionTimerEl.textContent = timerText;
-    sessionTimerEl.className = activeSession.running
-      ? "session-badge active"
-      : "session-badge idle";
   }
+  sessionTimerEl.classList.toggle("active", activeSession.running);
+  sessionTimerEl.classList.toggle("idle", !activeSession.running);
+  // The badge is gone one minute after the game exits — never a permanent
+  // "Idle" chip.
+  sessionTimerEl.classList.toggle(
+    "hidden",
+    !sessionBadgeVisible(activeSession.running, sessionEndedAt, Date.now()),
+  );
 }
 
 function updateActionPills() {
