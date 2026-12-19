@@ -215,10 +215,10 @@ test("a null session payload leaves the overlay working", async () => {
     stub.state.session = { running: false, game_id: null, game_name: null, elapsed_seconds: 0 };
     stub.handlers["library-updated"]();
     await nextFrames(200);
-    assert.equal(timer.textContent, "Idle");
-    // The badge lingers for one minute after the exit instead of vanishing
-    // mid-read, but it is not a permanent "Idle" chip either.
-    assert.equal(timer.classList.contains("hidden"), false, "grace keeps the badge up");
+    // The badge pauses on the final playtime instead of counting on or
+    // switching to a permanent "Idle" chip.
+    assert.equal(timer.textContent, "00:01:05", "paused at the final playtime");
+    assert.equal(timer.classList.contains("hidden"), false, "the pause lasts a minute");
     assert.equal(timer.classList.contains("idle"), true);
   } finally {
     stub.stopTimers();

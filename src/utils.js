@@ -9,14 +9,17 @@ export function formatHours(seconds) {
   return `${(total / 3600).toFixed(1)}h`;
 }
 
-// The session badge lingers for one minute after a game exits — matching
-// the overlay tools' auto-close delay — before it disappears.
+// The session badge pauses on the final playtime for one minute after a
+// game exits — matching the overlay tools' auto-close delay — then vanishes.
 export const SESSION_BADGE_GRACE_MS = 60_000;
 
 export function sessionBadgeVisible(running, endedAt, now) {
-  if (running) return true;
-  if (endedAt === null || endedAt === undefined) return false;
-  return now - endedAt < SESSION_BADGE_GRACE_MS;
+  // Once the session has ended, the grace window alone rules: a stale
+  // "running" payload arriving late can neither stretch nor restart it.
+  if (endedAt !== null && endedAt !== undefined) {
+    return now - endedAt < SESSION_BADGE_GRACE_MS;
+  }
+  return !!running;
 }
 
 export function formatTimerHMS(totalSeconds) {
