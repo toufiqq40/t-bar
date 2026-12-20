@@ -36,8 +36,8 @@ const CLASS_NAME: [u16; 18] = [
 const CLASS_NAME_TITLE: [u16; 7] = [84, 45, 66, 65, 82, 0, 0];
 const TILE_LEFT: i32 = 32;
 const TILE_TOP: i32 = 112;
-const TILE_WIDTH: i32 = 208;
-const TILE_HEIGHT: i32 = 120;
+const TILE_WIDTH: i32 = 216;
+const TILE_HEIGHT: i32 = 144;
 const TILE_GAP: i32 = 16;
 const GRID_COLUMNS: i32 = 4;
 
@@ -265,6 +265,11 @@ pub(crate) fn visible_games() -> Vec<GameEntry> {
     sort_game_entries(games, running_id.as_deref())
 }
 
+fn columns_for_width(client_width: i32) -> usize {
+    ((client_width - TILE_LEFT * 2 + TILE_GAP) / (TILE_WIDTH + TILE_GAP))
+        .clamp(1, GRID_COLUMNS) as usize
+}
+
 fn sort_game_entries(mut games: Vec<GameEntry>, running_id: Option<&str>) -> Vec<GameEntry> {
     games.sort_by(|a, b| {
         let a_running = running_id == Some(a.id.as_str());
@@ -365,9 +370,7 @@ unsafe fn paint(hwnd: HWND) {
     if games.is_empty() {
         draw_text(hdc, 32, 124, "No games yet. Use + Add Game above to add your first title.");
     } else {
-        let columns = (((client.right - client.left - TILE_LEFT * 2 + TILE_GAP)
-            / (TILE_WIDTH + TILE_GAP))
-            .clamp(1, GRID_COLUMNS)) as usize;
+        let columns = columns_for_width(client.right - client.left);
         for (index, game) in games.iter().enumerate() {
             let col = (index % columns) as i32;
             let row = (index / columns) as i32;
@@ -381,10 +384,10 @@ unsafe fn paint(hwnd: HWND) {
             };
             draw_tile_surface(hdc, &rect, index == FOCUSED_GAME.load(Ordering::Relaxed));
             let logo_rect = RECT {
-                left: left + 10,
-                top: top + 36,
-                right: left + 54,
-                bottom: top + 80,
+                left: left + 14,
+                top: top + 22,
+                right: left + 62,
+                bottom: top + 70,
             };
             if !crate::native_images::draw(hdc, &game.logo_path, &logo_rect) {
                 SetTextColor(hdc, 0x0000E5FF);
@@ -395,20 +398,21 @@ unsafe fn paint(hwnd: HWND) {
                     .unwrap_or('?')
                     .to_uppercase()
                     .to_string();
-                draw_text(hdc, left + 16, top + 40, &fallback);
+                draw_text(hdc, left + 31, top + 39, &fallback);
             }
             SetTextColor(hdc, 0x00F1F5F9);
-            draw_text(hdc, left + 54, top + 24, &game.name);
-            SetTextColor(hdc, 0x00FFE500);
-            draw_text(hdc, left + 54, top + 66, &format_playtime(game.playtime_seconds));
+            draw_text(hdc, left + 72, top + 23, &game.name);
+            SetTextColor(hdc, 0x007DD3FC);
+            draw_text(hdc, left + 72, top + 49, &format_playtime(game.playtime_seconds));
             if running_id.as_deref() == Some(game.id.as_str()) {
-                draw_text(hdc, left + 54, top + 92, "RUNNING");
+                SetTextColor(hdc, 0x0022F58F);
+                draw_text(hdc, left + 72, top + 75, "RUNNING");
             } else if game.exe_path.is_empty() {
                 SetTextColor(hdc, 0x0094A3B8);
-                draw_text(hdc, left + 54, top + 92, "Missing executable");
+                draw_text(hdc, left + 72, top + 75, "Missing executable");
             }
             SetTextColor(hdc, 0x00FFE500);
-            draw_text(hdc, left + TILE_WIDTH - 48, top + 92, "Edit");
+            draw_pill(hdc, left + TILE_WIDTH - 58, top + 104, 48, 28, "Edit", false);
         }
     }
     EndPaint(hwnd, &paint);
@@ -534,7 +538,7 @@ unsafe fn handle_edit_click(hwnd: HWND, lparam: LPARAM) -> bool {
     {
         return false;
     }
-    let columns = (((client.right - TILE_LEFT * 2 + TILE_GAP) / step_x).clamp(1, GRID_COLUMNS)) as usize;
+    let columns = columns_for_width(client.right - client.left);
     let index = row as usize * columns + col as usize;
     let games = visible_games();
     let Some(game) = games.get(index).cloned() else { return false; };
@@ -562,7 +566,7 @@ unsafe fn launch_tile(hwnd: HWND, lparam: LPARAM) {
         GetClientRect(hwnd, &mut client);
         client.right - client.left
     };
-    let columns = (((client_width - TILE_LEFT * 2 + TILE_GAP) / step_x).clamp(1, GRID_COLUMNS)) as usize;
+    let columns = columns_for_width(client_width);
     let index = row as usize * columns + col as usize;
     let Some(game) = games.get(index) else {
         return;
@@ -613,9 +617,7 @@ fn navigate(hwnd: HWND, key: u32) {
         GetClientRect(hwnd, &mut client);
         client.right - client.left
     };
-    let columns = ((client_width - TILE_LEFT * 2 + TILE_GAP)
-        / (TILE_WIDTH + TILE_GAP))
-        .clamp(1, GRID_COLUMNS) as usize;
+    let columns = columns_for_width(client_width);
     match key as u16 {
         VK_LEFT => selected = (selected + games.len() - 1) % games.len(),
         VK_RIGHT => selected = (selected + 1) % games.len(),
@@ -677,6 +679,15 @@ mod tests {
             playtime_seconds,
             ..GameEntry::default()
         }
+    }
+
+    #[test]
+    fn launcher_grid_columns_follow_client_width_and_remain_bounded() {
+        assert_eq!(columns_for_width(980), 4);
+        assert_eq!(columns_for_width(760), 3);
+        assert_eq!(columns_for_width(560), 2);
+        assert_eq!(columns_for_width(300), 1);
+        assert_eq!(columns_for_width(5000), 4);
     }
 
     #[test]
