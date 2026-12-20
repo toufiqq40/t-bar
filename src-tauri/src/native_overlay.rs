@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect, InvalidateRect,
-    SetBkMode, SetTextColor, TextOutW, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect,
+    RoundRect, SelectObject, SetBkMode, SetTextColor, TextOutW, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -361,16 +361,7 @@ pub unsafe fn paint(hwnd: HWND) {
     if hdc.is_null() { return; }
     let mut rect: RECT = std::mem::zeroed();
     windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect);
-    let background = CreateSolidBrush(0x00100A07);
-    if !background.is_null() {
-        FillRect(hdc, &rect, background);
-        DeleteObject(background);
-    }
-    let border = CreateSolidBrush(0x00FFE500);
-    if !border.is_null() {
-        FrameRect(hdc, &rect, border);
-        DeleteObject(border);
-    }
+    draw_panel(hdc, &rect);
     SetBkMode(hdc, TRANSPARENT as i32);
     SetTextColor(hdc, 0x00F1F5F9);
     draw_text(hdc, 24, 16, "T-BAR  /  SESSION");
@@ -439,18 +430,41 @@ pub unsafe fn paint(hwnd: HWND) {
     EndPaint(hwnd, &paint);
 }
 
+unsafe fn draw_panel(hdc: windows_sys::Win32::Graphics::Gdi::HDC, rect: &RECT) {
+    let background = CreateSolidBrush(0x00120C08);
+    let outline = CreatePen(PS_SOLID, 2, 0x00E500A8);
+    if background.is_null() || outline.is_null() {
+        if !background.is_null() { DeleteObject(background); }
+        if !outline.is_null() { DeleteObject(outline); }
+        return;
+    }
+    let old_brush = SelectObject(hdc, background as _);
+    let old_pen = SelectObject(hdc, outline as _);
+    RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, 28, 28);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(background);
+    DeleteObject(outline);
+}
+
 unsafe fn draw_button(hdc: windows_sys::Win32::Graphics::Gdi::HDC, x: i32, y: i32, label: &str, enabled: bool, focused: bool) {
     let rect = RECT { left: x, top: y, right: x + BUTTON_WIDTH, bottom: y + 34 };
-    let brush = CreateSolidBrush(if enabled { 0x00261812 } else { 0x0017110E });
-    if !brush.is_null() {
-        FillRect(hdc, &rect, brush);
-        DeleteObject(brush);
+    let fill_color = if !enabled { 0x0017110E } else if focused { 0x00382018 } else { 0x00261812 };
+    let border_color = if !enabled { 0x00505050 } else if focused { 0x00FFE500 } else { 0x00A855F7 };
+    let brush = CreateSolidBrush(fill_color);
+    let pen = CreatePen(PS_SOLID, if focused { 2 } else { 1 }, border_color);
+    if brush.is_null() || pen.is_null() {
+        if !brush.is_null() { DeleteObject(brush); }
+        if !pen.is_null() { DeleteObject(pen); }
+        return;
     }
-    let frame = CreateSolidBrush(if focused { 0x00FFE500 } else if enabled { 0x00A855F7 } else { 0x00505050 });
-    if !frame.is_null() {
-        FrameRect(hdc, &rect, frame);
-        DeleteObject(frame);
-    }
+    let old_brush = SelectObject(hdc, brush as _);
+    let old_pen = SelectObject(hdc, pen as _);
+    RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, 12, 12);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(brush);
+    DeleteObject(pen);
     SetTextColor(hdc, if enabled { 0x00F1F5F9 } else { 0x00708090 });
     draw_text(hdc, x + 10, y + 10, label);
 }
