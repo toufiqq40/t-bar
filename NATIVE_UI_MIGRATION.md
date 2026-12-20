@@ -48,15 +48,14 @@ logo/title/playtime/action placement are closer to the reference cards, and grid
 columns now adapt consistently to the client width and keyboard navigation.
 Game titles use the Windows Segoe UI face with single-line ellipsis clipping;
 GDI COLORREF values are mapped to the reference CSS palette rather than treated
-as CSS-order RGB. The native form Save and secondary buttons now use
-palette-matched background and text colors, while
-the HUD has rounded panel and action surfaces. This is a first visual
-parity pass, not a claim of full parity: the launcher and HUD still paint
-through GDI, the HUD now uses a rounded dark panel and rounded action surfaces,
-and forms use standard Win32 controls. Direct2D/DirectWrite rendering, exact
-typography/layout matching, consistent rounded form styling, and screenshot-
-based comparison remain outstanding. The existing `src/` frontend and tests remain
-the parity reference.
+as CSS-order RGB. The native form Save and secondary buttons use palette-matched
+colors; game/settings forms match the reference 520px modal width and picker
+fields reserve space correctly for both the input and browse button. The HUD
+uses rounded panel and action surfaces. This is a first visual-parity pass, not
+a claim of full parity: the launcher and HUD still paint through GDI, forms use
+standard Win32 controls, and exact typography/layout plus screenshot comparison
+remain outstanding. Direct2D/DirectWrite rendering is not yet implemented. The
+existing `src/` frontend and tests remain the parity reference.
 
 ## Validation status
 

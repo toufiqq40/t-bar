@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::state::{AppState, GameEntry, Settings};
 
 const CLASS: [u16; 17] = [78, 97, 116, 105, 118, 101, 70, 111, 114, 109, 87, 105, 110, 100, 111, 119, 0];
-const FORM_W: i32 = 560;
+const FORM_W: i32 = 520;
 const GAME_H: i32 = 610;
 const SETTINGS_H: i32 = 500;
 const NAME: u16 = 101;
@@ -206,12 +206,12 @@ unsafe fn create_controls(hwnd: HWND) {
 }
 
 unsafe fn create_game_fields(hwnd: HWND, game: Option<&GameEntry>) {
-    field(hwnd, "Game Name", NAME, game.map(|g| g.name.as_str()).unwrap_or(""), 22, 44, None);
-    field(hwnd, "Game Executable (.exe)", EXE, game.map(|g| g.exe_path.as_str()).unwrap_or(""), 90, 44, Some((BROWSE_EXE, "Browse…")));
-    field(hwnd, "Custom Logo / Icon (optional)", LOGO, game.map(|g| g.logo_path.as_str()).unwrap_or(""), 158, 44, Some((BROWSE_LOGO, "Browse…")));
-    field(hwnd, "Launch Arguments (optional)", ARGS, game.map(|g| g.args.as_str()).unwrap_or(""), 226, 44, None);
-    field(hwnd, "Working Directory (optional)", WORK_DIR, game.map(|g| g.working_dir.as_str()).unwrap_or(""), 294, 44, None);
-    field(hwnd, "Actual Game Executable (optional)", TRACKED_EXE, game.map(|g| g.tracked_exe_path.as_str()).unwrap_or(""), 362, 44, Some((BROWSE_TRACKED, "Browse…")));
+    field(hwnd, "Game Name", NAME, game.map(|g| g.name.as_str()).unwrap_or(""), 22, FORM_W - 44, None);
+    field(hwnd, "Game Executable (.exe)", EXE, game.map(|g| g.exe_path.as_str()).unwrap_or(""), 90, FORM_W - 44, Some((BROWSE_EXE, "Browse…")));
+    field(hwnd, "Custom Logo / Icon (optional)", LOGO, game.map(|g| g.logo_path.as_str()).unwrap_or(""), 158, FORM_W - 44, Some((BROWSE_LOGO, "Browse…")));
+    field(hwnd, "Launch Arguments (optional)", ARGS, game.map(|g| g.args.as_str()).unwrap_or(""), 226, FORM_W - 44, None);
+    field(hwnd, "Working Directory (optional)", WORK_DIR, game.map(|g| g.working_dir.as_str()).unwrap_or(""), 294, FORM_W - 44, None);
+    field(hwnd, "Actual Game Executable (optional)", TRACKED_EXE, game.map(|g| g.tracked_exe_path.as_str()).unwrap_or(""), 362, FORM_W - 44, Some((BROWSE_TRACKED, "Browse…")));
     let playtime = game.map(|g| format!("{}", g.playtime_seconds as f64 / 3600.0)).unwrap_or_else(|| "0".into());
     field(hwnd, "Playtime (hours)", PLAYTIME, &playtime, 430, FORM_W - 44, None);
 }
@@ -221,16 +221,28 @@ unsafe fn create_settings_fields(hwnd: HWND, settings: &Settings) {
     checkbox(hwnd, "24-Hour Clock Format", CLOCK_24, 76, settings.use_24h_clock);
     checkbox(hwnd, "Mute Navigation Sounds", MUTED, 116, settings.ui_muted);
     field(hwnd, "UI Sound Volume (0–100)", VOLUME, &format!("{}", (settings.ui_volume * 100.0).round() as u8), 166, FORM_W - 44, None);
-    field(hwnd, "MSI Afterburner Path (optional)", AFTERBURNER, &settings.afterburner_path, 234, 390, Some((BROWSE_AFTERBURNER, "Browse…")));
-    field(hwnd, "RTSS Path (optional)", RTSS, &settings.rtss_path, 302, 390, Some((BROWSE_RTSS, "Browse…")));
+    field(hwnd, "MSI Afterburner Path (optional)", AFTERBURNER, &settings.afterburner_path, 234, FORM_W - 44, Some((BROWSE_AFTERBURNER, "Browse…")));
+    field(hwnd, "RTSS Path (optional)", RTSS, &settings.rtss_path, 302, FORM_W - 44, Some((BROWSE_RTSS, "Browse…")));
+}
+
+fn field_geometry(width: i32, has_browse: bool) -> (i32, Option<(i32, i32)>) {
+    let width = width.max(0);
+    if has_browse {
+        let browse_width = width.min(86);
+        let gap = if width >= 94 { 8 } else { 0 };
+        let input_width = (width - browse_width - gap).max(0);
+        (input_width, Some((22 + input_width + gap, browse_width)))
+    } else {
+        (width, None)
+    }
 }
 
 unsafe fn field(hwnd: HWND, label: &str, id: u16, value: &str, y: i32, width: i32, browse: Option<(u16, &str)>) {
     child(hwnd, "STATIC", label, 22, y, FORM_W - 44, 20, 0, 0);
-    let field_width = if browse.is_some() { width - 94 } else { width };
+    let (field_width, browse_geometry) = field_geometry(width, browse.is_some());
     child(hwnd, "EDIT", value, 22, y + 22, field_width, 28, id, WS_TABSTOP | ES_AUTOHSCROLL as u32);
-    if let Some((browse_id, text)) = browse {
-        child(hwnd, "BUTTON", text, 22 + field_width + 8, y + 22, 86, 28, browse_id, WS_TABSTOP | BS_PUSHBUTTON as u32);
+    if let (Some((browse_id, text)), Some((browse_x, browse_width))) = (browse, browse_geometry) {
+        child(hwnd, "BUTTON", text, browse_x, y + 22, browse_width, 28, browse_id, WS_TABSTOP | BS_PUSHBUTTON as u32);
     }
 }
 
@@ -404,7 +416,14 @@ fn wide(text: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_playtime;
+    use super::{field_geometry, parse_playtime};
+
+    #[test]
+    fn form_fields_reserve_a_valid_full_width_for_browse_controls() {
+        assert_eq!(field_geometry(476, false), (476, None));
+        assert_eq!(field_geometry(476, true), (382, Some((412, 86))));
+        assert_eq!(field_geometry(40, true), (0, Some((22, 40))));
+    }
 
     #[test]
     fn formatting_only_playtime_changes_preserve_exact_seconds() {
