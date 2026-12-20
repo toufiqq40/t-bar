@@ -8,7 +8,7 @@ T-BAR is a Windows 10/11 x64 tray utility (Tauri 2 + Rust backend + two HTML/JS 
 
 1. **Maximum 30MB total working set at all times** — idle with only the tray, with the launcher open, and with the overlay bar open. Target realistic result: 15–30MB.
 2. **Zero `msedgewebview2.exe` processes ever** — WebView2 must never initialize (verify in Task Manager across every scenario).
-3. **Fast response**: any window visible within **100ms**; app usable <1s after start; no perceptible lag in navigation/animations (60fps island animation).
+3. **Fast response**: any window visible within **100ms**; app usable <1s after start; animations locked to the display refresh rate (smooth 60–120Hz+, no dropped frames — the redraw workload is a sub-1ms GPU pass for surfaces this size).
 4. **Identical style and behavior**: the launcher and the overlay bar must look and behave the same as today — same layout, colors, radii, gradients, fonts, sizes, animations, sounds, keyboard/gamepad navigation, and all features.
 
 **Approved approach (do not substitute):** raw Win32 windowing + **Direct2D/DirectWrite/WIC drawing**, written in Rust with the `windows` crate. Explicitly rejected alternatives — do not propose or use them: WinUI 3 / Windows App SDK (~100MB+ runtime, fails criterion 1), C#/WinForms/.NET (adds a runtime dependency and forces porting the Rust backend), egui/iced/slint (GPU stacks typically exceed the memory budget; egui's aesthetic fights pixel-parity), and any webview/Electron.
@@ -48,7 +48,7 @@ T-BAR is a Windows 10/11 x64 tray utility (Tauri 2 + Rust backend + two HTML/JS 
 ### Overlay bar (`bar.html` inventory)
 - Transparent, undecorated, always-on-top, skip-taskbar, no shadow, 520×196 base — native: `WS_POPUP` + `WS_EX_TOPMOST` + `WS_EX_TOOLWINDOW` (no taskbar) + per-pixel alpha. Prefer `WS_EX_NOREDIRECTIONBITMAP` with D2D alpha rendering; fall back to `WS_EX_LAYERED` + `UpdateLayeredWindow` (premultiplied) if needed. Verify transparency on Win10 and Win11.
 - Positioning: reuse `position_compact_bar` math (top-center, per-game-count width, modal variant 310×206) — port it as-is.
-- Island open/close animation: same duration/easing as `bar_animation.js`/CSS transitions (time-based interpolation + 16ms timer while animating).
+- Island open/close animation: same duration/easing as `bar_animation.js`/CSS transitions (time-based interpolation). Drive frames at display refresh: high-precision timer (`timeBeginPeriod(1)` or waitable timers) + `DwmFlush()` after present — do not rely on the default 15.6ms `SetTimer`, which caps near 60fps.
 - Game tiles (max 6 visible), action pills (OSD toggle with ON/OFF label + dot, Exit Tools, Force Kill), confirm card (kill/switch flows with the exact copy strings), empty state, focus ring + navigation exactly as `bar_navigation.js` (zones: games/actions; horizontal+vertical wrap; gamepad too).
 - **Session badge**: frozen playtime during the 60s grace after exit (`sessionBadgeVisible` semantics: ended-timestamp rules, stale running can't stretch it), then hidden; visible live count while running; restore from backend `ended_at_ms` on open (§2.2). Idle/no-session → hidden.
 - Suspend/resume: opening the bar suspends the running game (`suspend_active_if_running`), closing resumes — keep the exact current call ordering in show/hide paths, including error paths that resume.
