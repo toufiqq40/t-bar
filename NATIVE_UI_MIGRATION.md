@@ -46,8 +46,10 @@ blue gradient wash, rounded tile surfaces, and subdued outlined action pills to
 bring its GDI rendering closer to the frontend palette. Tile proportions and
 logo/title/playtime/action placement are closer to the reference cards, and grid
 columns now adapt consistently to the client width and keyboard navigation.
-The native form Save and secondary buttons now use palette-matched background
-and text colors, while
+Game titles use the Windows Segoe UI face with single-line ellipsis clipping;
+GDI COLORREF values are mapped to the reference CSS palette rather than treated
+as CSS-order RGB. The native form Save and secondary buttons now use
+palette-matched background and text colors, while
 the HUD has rounded panel and action surfaces. This is a first visual
 parity pass, not a claim of full parity: the launcher and HUD still paint
 through GDI, the HUD now uses a rounded dark panel and rounded action surfaces,

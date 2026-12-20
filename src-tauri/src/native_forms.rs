@@ -171,7 +171,7 @@ unsafe extern "system" fn form_proc(hwnd: HWND, message: u32, wparam: WPARAM, lp
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let hdc = wparam as windows_sys::Win32::Graphics::Gdi::HDC;
-            SetTextColor(hdc, 0x00F1F5F9);
+            SetTextColor(hdc, 0x00F9F5F1);
             SetBkColor(hdc, 0x00261812);
             *FIELD_BRUSH.get_or_init(|| CreateSolidBrush(0x00261812) as isize) as LRESULT
         }
@@ -183,7 +183,7 @@ unsafe extern "system" fn form_proc(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 SetBkColor(hdc, 0x00F8BD38);
                 *PRIMARY_BRUSH.get_or_init(|| CreateSolidBrush(0x00F8BD38) as isize) as LRESULT
             } else {
-                SetTextColor(hdc, 0x00F1F5F9);
+                SetTextColor(hdc, 0x00F9F5F1);
                 SetBkColor(hdc, 0x0032241B);
                 *BUTTON_BRUSH.get_or_init(|| CreateSolidBrush(0x0032241B) as isize) as LRESULT
             }

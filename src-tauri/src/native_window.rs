@@ -9,16 +9,18 @@ use std::time::Instant;
 use tauri::{AppHandle, Manager};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect,
-    InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, TextOutW, UpdateWindow,
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
+    FrameRect, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, TextOutW,
+    UpdateWindow,
     PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetForegroundWindow, GetSystemMetrics,
-    IsWindowVisible, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow,
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetForegroundWindow,
+    GetSystemMetrics, IsWindowVisible, PostMessageW, RegisterClassW, SetForegroundWindow,
+    SetTimer, ShowWindow,
     WNDCLASSW, WS_CLIPCHILDREN,
     WS_OVERLAPPEDWINDOW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, WM_APP, WM_CLOSE,
     WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_PAINT, WM_TIMER,
@@ -47,6 +49,7 @@ static FOCUSED_GAME: AtomicUsize = AtomicUsize::new(0);
 static KILL_ARMED: AtomicBool = AtomicBool::new(false);
 static IN_FLIGHT_LAUNCHES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static LAST_ERROR: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+static UI_FONT: OnceLock<isize> = OnceLock::new();
 const UI_EVENT_MESSAGE: u32 = WM_APP + 0x31;
 
 unsafe extern "system" fn window_proc(
@@ -304,8 +307,8 @@ unsafe fn draw_launcher_background(hdc: windows_sys::Win32::Graphics::Gdi::HDC, 
 }
 
 unsafe fn draw_tile_surface(hdc: windows_sys::Win32::Graphics::Gdi::HDC, rect: &RECT, focused: bool) {
-    let fill = CreateSolidBrush(if focused { 0x00221812 } else { 0x00271A12 });
-    let pen = CreatePen(PS_SOLID, if focused { 2 } else { 1 }, if focused { 0x00FFE500 } else { 0x00313B4B });
+    let fill = CreateSolidBrush(if focused { 0x00261812 } else { 0x00231B17 });
+    let pen = CreatePen(PS_SOLID, if focused { 2 } else { 1 }, if focused { 0x00FFF000 } else { 0x003B3029 });
     if fill.is_null() || pen.is_null() {
         if !fill.is_null() { DeleteObject(fill); }
         if !pen.is_null() { DeleteObject(pen); }
@@ -350,13 +353,13 @@ unsafe fn paint(hwnd: HWND) {
     GetClientRect(hwnd, &mut client);
     draw_launcher_background(hdc, &client);
     SetBkMode(hdc, TRANSPARENT as i32);
-    SetTextColor(hdc, 0x00F1F5F9);
+    SetTextColor(hdc, 0x00F9F5F1);
     draw_text(hdc, 32, 28, "T-BAR");
-    SetTextColor(hdc, 0x00A8B4C8);
+    SetTextColor(hdc, 0x00C8B4A8);
     draw_text(hdc, 32, 48, "YOUR LIBRARY");
     draw_pill(hdc, (client.right - 182).max(32), 22, 84, 32, "+ Add Game", false);
     draw_pill(hdc, (client.right - 92).max(32), 22, 72, 32, "Settings", false);
-    SetTextColor(hdc, 0x00F1F5F9);
+    SetTextColor(hdc, 0x00F9F5F1);
     draw_text(hdc, 32, 62, "Your games");
     draw_status(hdc, &client);
 
@@ -390,7 +393,7 @@ unsafe fn paint(hwnd: HWND) {
                 bottom: top + 70,
             };
             if !crate::native_images::draw(hdc, &game.logo_path, &logo_rect) {
-                SetTextColor(hdc, 0x0000E5FF);
+                SetTextColor(hdc, 0x00FFE500);
                 let fallback = game
                     .name
                     .chars()
@@ -400,15 +403,24 @@ unsafe fn paint(hwnd: HWND) {
                     .to_string();
                 draw_text(hdc, left + 31, top + 39, &fallback);
             }
-            SetTextColor(hdc, 0x00F1F5F9);
-            draw_text(hdc, left + 72, top + 23, &game.name);
-            SetTextColor(hdc, 0x007DD3FC);
+            SetTextColor(hdc, 0x00F9F5F1);
+            draw_text_ellipsized(
+                hdc,
+                RECT {
+                    left: left + 72,
+                    top: top + 18,
+                    right: left + TILE_WIDTH - 12,
+                    bottom: top + 42,
+                },
+                &game.name,
+            );
+            SetTextColor(hdc, 0x00FCD37D);
             draw_text(hdc, left + 72, top + 49, &format_playtime(game.playtime_seconds));
             if running_id.as_deref() == Some(game.id.as_str()) {
-                SetTextColor(hdc, 0x0022F58F);
+                SetTextColor(hdc, 0x008FF522);
                 draw_text(hdc, left + 72, top + 75, "RUNNING");
             } else if game.exe_path.is_empty() {
-                SetTextColor(hdc, 0x0094A3B8);
+                SetTextColor(hdc, 0x00B8A394);
                 draw_text(hdc, left + 72, top + 75, "Missing executable");
             }
             SetTextColor(hdc, 0x00FFE500);
@@ -440,7 +452,7 @@ unsafe fn draw_status(hdc: windows_sys::Win32::Graphics::Gdi::HDC, client: &RECT
                 };
                 draw_text(hdc, (client.right - 220).max(32), 62, kill_label);
             } else {
-                SetTextColor(hdc, 0x0094A3B8);
+                SetTextColor(hdc, 0x00B8A394);
                 draw_text(hdc, 32, 88, "Ready to launch");
             }
         }
@@ -470,7 +482,7 @@ unsafe fn draw_status(hdc: windows_sys::Win32::Graphics::Gdi::HDC, client: &RECT
             "{:02}/{:02}/{:04}  {clock}",
             local_time.wMonth, local_time.wDay, local_time.wYear
         );
-        SetTextColor(hdc, 0x0094A3B8);
+        SetTextColor(hdc, 0x00B8A394);
         draw_text(hdc, 32, (client.bottom - 32).max(0), &date_time);
     }
     if let Some(last_error) = LAST_ERROR.get() {
@@ -489,9 +501,40 @@ fn format_elapsed(seconds: u64) -> String {
     format!("{:02}:{:02}:{:02}", seconds / 3600, (seconds / 60) % 60, seconds % 60)
 }
 
+unsafe fn select_ui_font(hdc: windows_sys::Win32::Graphics::Gdi::HDC) -> windows_sys::Win32::Graphics::Gdi::HGDIOBJ {
+    const SEGOE_UI: [u16; 9] = [83, 101, 103, 111, 101, 32, 85, 73, 0];
+    let font = *UI_FONT.get_or_init(|| {
+        CreateFontW(
+            -15, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, SEGOE_UI.as_ptr(),
+        ) as isize
+    });
+    SelectObject(hdc, font as _)
+}
+
 unsafe fn draw_text(hdc: windows_sys::Win32::Graphics::Gdi::HDC, x: i32, y: i32, value: &str) {
     let wide: Vec<u16> = value.encode_utf16().collect();
+    let previous = select_ui_font(hdc);
     TextOutW(hdc, x, y, wide.as_ptr(), wide.len().min(i32::MAX as usize) as i32);
+    SelectObject(hdc, previous);
+}
+
+unsafe fn draw_text_ellipsized(
+    hdc: windows_sys::Win32::Graphics::Gdi::HDC,
+    rect: RECT,
+    value: &str,
+) {
+    let max_chars = ((rect.right - rect.left).max(1) / 8).max(1) as usize;
+    let display = ellipsize_by_char_count(value, max_chars);
+    draw_text(hdc, rect.left, rect.top + 3, &display);
+}
+
+fn ellipsize_by_char_count(value: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= max_chars {
+        return value.to_owned();
+    }
+    let visible = max_chars.saturating_sub(1);
+    chars.into_iter().take(visible).chain(std::iter::once('…')).collect()
 }
 
 fn format_playtime(seconds: u64) -> String {
@@ -679,6 +722,14 @@ mod tests {
             playtime_seconds,
             ..GameEntry::default()
         }
+    }
+
+    #[test]
+    fn native_title_ellipsis_keeps_short_titles_and_truncates_unicode_safely() {
+        assert_eq!(ellipsize_by_char_count("Hades", 8), "Hades");
+        assert_eq!(ellipsize_by_char_count("The Legend of Zelda", 8), "The Leg…");
+        assert_eq!(ellipsize_by_char_count("猫とドラゴン", 5), "猫とドラ…");
+        assert_eq!(ellipsize_by_char_count("A long title", 1), "…");
     }
 
     #[test]

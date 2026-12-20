@@ -363,9 +363,9 @@ pub unsafe fn paint(hwnd: HWND) {
     windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect);
     draw_panel(hdc, &rect);
     SetBkMode(hdc, TRANSPARENT as i32);
-    SetTextColor(hdc, 0x00F1F5F9);
+    SetTextColor(hdc, 0x00F9F5F1);
     draw_text(hdc, 24, 16, "T-BAR  /  SESSION");
-    SetTextColor(hdc, 0x0094A3B8);
+    SetTextColor(hdc, 0x00B8A394);
     draw_text(hdc, WIDTH - 128, 16, "ESC / B  Close");
 
     let app = APP.get();
@@ -387,10 +387,10 @@ pub unsafe fn paint(hwnd: HWND) {
         }.unwrap_or("Game session");
         draw_text(hdc, 24, 43, game);
         let status = format!("{}  {}", if running { "PLAYING" } else { "SESSION ENDED" }, format_timer(seconds));
-        SetTextColor(hdc, if running { 0x00FFE500 } else { 0x0094A3B8 });
+        SetTextColor(hdc, if running { 0x00FFE500 } else { 0x00B8A394 });
         draw_text(hdc, 24, 70, &status);
     } else {
-        SetTextColor(hdc, 0x0094A3B8);
+        SetTextColor(hdc, 0x00B8A394);
         draw_text(hdc, 24, 54, "No active game session");
     }
 
@@ -401,13 +401,13 @@ pub unsafe fn paint(hwnd: HWND) {
         let hour = if use_24h { now.wHour } else { match now.wHour % 12 { 0 => 12, value => value } };
         let clock = if use_24h { format!("{hour:02}:{:02}", now.wMinute) } else { format!("{hour}:{:02} {}", now.wMinute, if now.wHour < 12 { "AM" } else { "PM" }) };
         let date = format!("{:02}/{:02}/{:04}  {clock}", now.wMonth, now.wDay, now.wYear);
-        SetTextColor(hdc, 0x0094A3B8);
+        SetTextColor(hdc, 0x00B8A394);
         draw_text(hdc, 24, 103, &date);
     }
 
     let pending = PENDING_ACTION.get_or_init(|| Mutex::new(None)).lock().ok().and_then(|action| action.clone());
     if let Some(action) = pending {
-        SetTextColor(hdc, 0x00F1F5F9);
+        SetTextColor(hdc, 0x00F9F5F1);
         match action {
             PendingAction::Kill => draw_text(hdc, 320, 48, "Force quit the running game?"),
             PendingAction::Switch { game_name, .. } => draw_text(hdc, 320, 48, &format!("Switch to {game_name}?")),
@@ -424,7 +424,7 @@ pub unsafe fn paint(hwnd: HWND) {
             let x = BUTTON_LEFT + index as i32 * (BUTTON_WIDTH + BUTTON_GAP);
             draw_button(hdc, x, BUTTON_TOP, label, enabled, index == FOCUSED_ACTION.load(Ordering::Relaxed));
         }
-        SetTextColor(hdc, 0x0094A3B8);
+        SetTextColor(hdc, 0x00B8A394);
         draw_text(hdc, 24, 184, "Arrows switch  ·  Enter select  ·  O OSD  ·  T tools  ·  K kill  ·  Esc close");
     }
     EndPaint(hwnd, &paint);
@@ -432,7 +432,7 @@ pub unsafe fn paint(hwnd: HWND) {
 
 unsafe fn draw_panel(hdc: windows_sys::Win32::Graphics::Gdi::HDC, rect: &RECT) {
     let background = CreateSolidBrush(0x00120C08);
-    let outline = CreatePen(PS_SOLID, 2, 0x00E500A8);
+    let outline = CreatePen(PS_SOLID, 2, 0x00F65C8B);
     if background.is_null() || outline.is_null() {
         if !background.is_null() { DeleteObject(background); }
         if !outline.is_null() { DeleteObject(outline); }
@@ -450,7 +450,7 @@ unsafe fn draw_panel(hdc: windows_sys::Win32::Graphics::Gdi::HDC, rect: &RECT) {
 unsafe fn draw_button(hdc: windows_sys::Win32::Graphics::Gdi::HDC, x: i32, y: i32, label: &str, enabled: bool, focused: bool) {
     let rect = RECT { left: x, top: y, right: x + BUTTON_WIDTH, bottom: y + 34 };
     let fill_color = if !enabled { 0x0017110E } else if focused { 0x00382018 } else { 0x00261812 };
-    let border_color = if !enabled { 0x00505050 } else if focused { 0x00FFE500 } else { 0x00A855F7 };
+    let border_color = if !enabled { 0x00505050 } else if focused { 0x00FFE500 } else { 0x00F755A8 };
     let brush = CreateSolidBrush(fill_color);
     let pen = CreatePen(PS_SOLID, if focused { 2 } else { 1 }, border_color);
     if brush.is_null() || pen.is_null() {
@@ -465,7 +465,7 @@ unsafe fn draw_button(hdc: windows_sys::Win32::Graphics::Gdi::HDC, x: i32, y: i3
     SelectObject(hdc, old_pen);
     DeleteObject(brush);
     DeleteObject(pen);
-    SetTextColor(hdc, if enabled { 0x00F1F5F9 } else { 0x00708090 });
+    SetTextColor(hdc, if enabled { 0x00F9F5F1 } else { 0x00908070 });
     draw_text(hdc, x + 10, y + 10, label);
 }
 
