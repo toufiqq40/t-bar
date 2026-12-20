@@ -9,12 +9,12 @@ use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, SetBkColor, SetTextCol
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CreateWindowExW,
     DefWindowProcW, DestroyWindow, GetDlgItem, GetSystemMetrics,
-    GetWindowTextLengthW, GetWindowTextW, MessageBoxW, RegisterClassW,
+    GetDlgCtrlID, GetWindowTextLengthW, GetWindowTextW, MessageBoxW, RegisterClassW,
     SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow, WNDCLASSW,
     WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_OVERLAPPED,
     WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, ES_AUTOHSCROLL, MB_ICONWARNING,
     MB_OK, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLORSTATIC, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_CTLCOLOREDIT, WM_DESTROY,
 };
 
 use crate::state::{AppState, GameEntry, Settings};
@@ -59,6 +59,8 @@ static FORM: OnceLock<Mutex<Option<ActiveForm>>> = OnceLock::new();
 static FORM_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 static FIELD_BRUSH: OnceLock<isize> = OnceLock::new();
+static BUTTON_BRUSH: OnceLock<isize> = OnceLock::new();
+static PRIMARY_BRUSH: OnceLock<isize> = OnceLock::new();
 
 #[link(name = "user32")]
 extern "system" {
@@ -147,7 +149,7 @@ fn open(app: AppHandle, form: Form, title: &str, height: i32) {
     }
 }
 
-unsafe extern "system" fn form_proc(hwnd: HWND, message: u32, wparam: WPARAM, _lparam: isize) -> LRESULT {
+unsafe extern "system" fn form_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: isize) -> LRESULT {
     match message {
         WM_CREATE => {
             create_controls(hwnd);
@@ -173,8 +175,21 @@ unsafe extern "system" fn form_proc(hwnd: HWND, message: u32, wparam: WPARAM, _l
             SetBkColor(hdc, 0x00261812);
             *FIELD_BRUSH.get_or_init(|| CreateSolidBrush(0x00261812) as isize) as LRESULT
         }
+        WM_CTLCOLORBTN => {
+            let hdc = wparam as windows_sys::Win32::Graphics::Gdi::HDC;
+            let control_id = GetDlgCtrlID(lparam as HWND) as u16;
+            if control_id == SAVE {
+                SetTextColor(hdc, 0x001F1208);
+                SetBkColor(hdc, 0x00F8BD38);
+                *PRIMARY_BRUSH.get_or_init(|| CreateSolidBrush(0x00F8BD38) as isize) as LRESULT
+            } else {
+                SetTextColor(hdc, 0x00F1F5F9);
+                SetBkColor(hdc, 0x0032241B);
+                *BUTTON_BRUSH.get_or_init(|| CreateSolidBrush(0x0032241B) as isize) as LRESULT
+            }
+        }
         WM_DESTROY => 0,
-        _ => DefWindowProcW(hwnd, message, wparam, _lparam),
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
     }
 }
 

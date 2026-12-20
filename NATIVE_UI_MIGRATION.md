@@ -43,7 +43,9 @@ kept consistent with the launcher's running/recent/high-playtime ordering.
 
 The native behavior slice is complete. The launcher now also uses a dark
 blue gradient wash, rounded tile surfaces, and subdued outlined action pills to
-bring its GDI rendering closer to the frontend palette. This is a first visual
+bring its GDI rendering closer to the frontend palette. The native form Save
+and secondary buttons now use palette-matched background and text colors, while
+the HUD has rounded panel and action surfaces. This is a first visual
 parity pass, not a claim of full parity: the launcher and HUD still paint
 through GDI, the HUD now uses a rounded dark panel and rounded action surfaces,
 and forms use standard Win32 controls. Direct2D/DirectWrite rendering, exact
