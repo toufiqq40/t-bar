@@ -1,0 +1,8 @@
+﻿/target
+/games.json
+/icons_cache
+/suspend_journal.json
+/hidhide_journal.json
+*.exe
+*.zip
+*.rar

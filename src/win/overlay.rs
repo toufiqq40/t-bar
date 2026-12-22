@@ -1,0 +1,1090 @@
+//! Top-center transparent Dynamic Island Overlay Bar (`WS_POPUP | WS_EX_TOPMOST |
+//! WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP`) with DirectComposition per-pixel alpha
+//! and 144 Hz time-based morph animation.
+//!
+//! * Opening saves the foreground window, auto-detects any already-running library game,
+//!   and suspends the active game via `NtSuspendProcess` + `suspend_journal.json`.
+//! * Closing resumes the game, clears the journal, restores foreground focus, hides the
+//!   window, and releases GPU icon bitmaps / swap chain target (RAM discipline).
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::Instant;
+
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, SetFocus, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use tbar::gamepad::NavEvent;
+use tbar::model::Game;
+use tbar::overlay_state::{
+    compute_session_badge, ActionColumn, ActionPill, ConfirmCard, ConfirmKind, InFlight, MorphPhase, MorphState,
+    OverlayFocus, OverlayZone,
+};
+use tbar::{anim, audio, overlay_tools, session_clock, ui_logic};
+
+use super::gfx::Surface;
+use super::overlay_view::{self, OverlayGame, OverlayHit, OverlayLayout, OverlayViewData, MAX_VISIBLE_GAMES};
+use super::{native_ops, wic, window_main};
+
+pub const CLASS_NAME: PCWSTR = w!("TBAR_OVERLAY_BAR");
+const TIMER_TICK_ID: usize = 19;
+const WM_OVERLAY_REFRESH: u32 = WM_APP + 10;
+static TOGGLE_GUARD: InFlight = InFlight::new();
+/// Wi-Fi state shared with background netsh thread: 0 = unknown, 1 = on, 2 = off.
+static WIFI_STATE: AtomicU8 = AtomicU8::new(0);
+static WIFI_BUSY: AtomicBool = AtomicBool::new(false);
+static TOOLS_BUSY: AtomicBool = AtomicBool::new(false);
+
+fn post_refresh(hwnd_usize: usize) {
+    if hwnd_usize != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd_usize as *mut std::ffi::c_void)),
+                WM_OVERLAY_REFRESH,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+struct OverlayState {
+    hwnd: Cell<HWND>,
+    dpi: Cell<u32>,
+    surface: RefCell<Option<Surface>>,
+    icons_gpu: RefCell<HashMap<String, (String, ID2D1Bitmap)>>,
+    morph: RefCell<MorphState>,
+    last_frame: RefCell<Option<Instant>>,
+    pulse_epoch: Instant,
+
+    focus: RefCell<OverlayFocus>,
+    confirm: RefCell<Option<ConfirmCard>>,
+    scroll_idx: Cell<usize>,
+    layout: RefCell<Option<OverlayLayout>>,
+
+    fg_before_open: Cell<usize>,
+    suspended_pid: Cell<Option<u32>>,
+    last_heartbeat_ms: Cell<u64>,
+    heartbeat_pulsing: Cell<bool>,
+    pending_resume: Cell<bool>,
+    pending_resume_since_ms: Cell<u64>,
+    osd_on: Cell<bool>,
+    cached_ab: Cell<bool>,
+    cached_rtss: Cell<bool>,
+    last_proc_poll_ms: Cell<u64>,
+    wifi_hovered: Cell<bool>,
+    auto_detect_poll_last: Cell<u64>,
+    live_active: Cell<bool>,
+}
+
+impl OverlayState {
+    fn new() -> Self {
+        Self {
+            hwnd: Cell::new(HWND::default()),
+            dpi: Cell::new(96),
+            surface: RefCell::new(None),
+            icons_gpu: RefCell::new(HashMap::new()),
+            morph: RefCell::new(MorphState::new()),
+            last_frame: RefCell::new(None),
+            pulse_epoch: Instant::now(),
+            focus: RefCell::new(OverlayFocus::default()),
+            confirm: RefCell::new(None),
+            scroll_idx: Cell::new(0),
+            layout: RefCell::new(None),
+            fg_before_open: Cell::new(0),
+            suspended_pid: Cell::new(None),
+            last_heartbeat_ms: Cell::new(0),
+            heartbeat_pulsing: Cell::new(false),
+            pending_resume: Cell::new(false),
+            pending_resume_since_ms: Cell::new(0),
+            osd_on: Cell::new(true),
+            cached_ab: Cell::new(false),
+            cached_rtss: Cell::new(false),
+            last_proc_poll_ms: Cell::new(0),
+            wifi_hovered: Cell::new(false),
+            auto_detect_poll_last: Cell::new(0),
+            live_active: Cell::new(false),
+        }
+    }
+}
+
+thread_local! {
+    static OVERLAY: OverlayState = OverlayState::new();
+}
+
+pub fn create() -> Result<HWND> {
+    unsafe {
+        let hinst = GetModuleHandleW(None)?;
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: CLASS_NAME,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            CLASS_NAME,
+            w!("T-BAR Overlay"),
+            WS_POPUP,
+            0,
+            0,
+            100,
+            100,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )?;
+        OVERLAY.with(|o| {
+            o.hwnd.set(hwnd);
+            o.dpi.set(GetDpiForWindow(hwnd).max(96));
+        });
+        Ok(hwnd)
+    }
+}
+
+pub fn is_visible() -> bool {
+    OVERLAY.with(|o| o.morph.borrow().is_visible())
+}
+
+pub fn is_animating() -> bool {
+    OVERLAY.with(|o| o.morph.borrow().is_animating())
+}
+
+pub fn has_pending_resume() -> bool {
+    OVERLAY.with(|o| o.pending_resume.get())
+}
+
+pub fn flush_pending_resume() {
+    OVERLAY.with(|o| o.try_flush_pending_resume());
+}
+
+pub fn toggle() {
+    let Some(_guard) = TOGGLE_GUARD.try_acquire() else { return };
+    if is_visible() {
+        close();
+    } else {
+        open();
+    }
+}
+
+pub fn open() {
+    OVERLAY.with(|o| o.open());
+}
+
+pub fn close() {
+    OVERLAY.with(|o| o.close());
+}
+
+pub fn hide_immediate() {
+    OVERLAY.with(|o| o.finish_hide());
+}
+
+/// Called by the main message loop while `is_animating()` is true.
+/// Waits on the swap chain's frame-latency handle for true 144 Hz vsync pacing.
+pub fn tick_frame() {
+    OVERLAY.with(|o| o.tick_frame());
+}
+
+pub fn on_gamepad(ev: NavEvent) {
+    OVERLAY.with(|o| o.on_gamepad(ev));
+}
+
+pub fn wait_frame_handle_ms(timeout_ms: u32) {
+    OVERLAY.with(|o| {
+        if let Ok(sg) = o.surface.try_borrow() {
+            if let Some(s) = sg.as_ref() {
+                s.wait_frame(timeout_ms);
+            }
+        }
+    });
+}
+
+fn date_time_strings(clock_24h: bool) -> (String, String) {
+    let st = unsafe { GetLocalTime() };
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let m = MONTHS[(st.wMonth.saturating_sub(1) as usize).min(11)];
+    let date = format!("{} {}", m, st.wDay);
+    let time = ui_logic::format_clock(st.wHour as u32, st.wMinute as u32, clock_24h);
+    (date, time)
+}
+
+fn icon_source_key(g: &Game) -> String {
+    if let Some(lp) = g.logo_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        format!("L:{lp}")
+    } else {
+        format!("E:{}:{}", g.id, g.exe_path)
+    }
+}
+
+impl OverlayState {
+    fn canvas_px(&self) -> (u32, u32, f32, f32) {
+        let (cw, ch) = overlay_view::max_canvas_size();
+        let scale = self.dpi.get().max(96) as f32 / 96.0;
+        ((cw * scale).ceil() as u32, (ch * scale).ceil() as u32, cw, ch)
+    }
+
+    fn position_top_center(&self) {
+        let hwnd = self.hwnd.get();
+        let (wpx, hpx, _, _) = self.canvas_px();
+        unsafe {
+            let mon = MonitorFromPoint(windows::Win32::Foundation::POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let rc = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                mi.rcMonitor
+            } else {
+                RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+            };
+            let x = rc.left + ((rc.right - rc.left) - wpx as i32) / 2;
+            let y = rc.top + 6;
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, wpx as i32, hpx as i32, SWP_NOACTIVATE);
+            self.dpi.set(GetDpiForWindow(hwnd).max(96));
+        }
+    }
+
+    fn ensure_surface(&self) -> bool {
+        if self.surface.borrow().is_some() {
+            return true;
+        }
+        let hwnd = self.hwnd.get();
+        let (wpx, hpx, _, _) = self.canvas_px();
+        let dpi = self.dpi.get();
+        let created = window_main::with_gfx(|gfx| Surface::new_composition(gfx, hwnd, wpx, hpx, dpi));
+        match created {
+            Some(Ok(surf)) => {
+                *self.surface.borrow_mut() = Some(surf);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn open(&self) {
+        // Reopening while waiting for button release cancels the pending resume cleanly.
+        self.pending_resume.set(false);
+        let was_hidden = !self.morph.borrow().is_visible();
+        if was_hidden {
+            // Save foreground game window BEFORE activating the overlay.
+            let fg = native_ops::foreground_window();
+            let my_hwnd = self.hwnd.get().0 as usize;
+            let launcher_hwnd = window_main::hwnd().0 as usize;
+            if fg != 0 && fg != my_hwnd && fg != launcher_hwnd {
+                self.fg_before_open.set(fg);
+            } else {
+                self.fg_before_open.set(0);
+            }
+
+            // Auto-detect an already-running library game on overlay open (launches Afterburner -m).
+            window_main::auto_detect_running_game();
+
+            // Default focus on every open: the running game's icon if playing, else the first game icon.
+            {
+                let snap = window_main::overlay_snapshot();
+                let target_idx = snap
+                    .active_game_id
+                    .as_deref()
+                    .and_then(|aid| snap.games.iter().position(|g| g.id == aid))
+                    .unwrap_or(0);
+                let mut f = self.focus.borrow_mut();
+                f.zone = OverlayZone::Games;
+                f.game_idx = target_idx;
+                f.action_idx = 0;
+            }
+
+            // Isolate XInput via Heartbeat Suspend (suspends game with crash-safe journal, then
+            // briefly pulses NtResumeProcess every ~1.8 s so Windows never flags "Not Responding").
+            // Also engage HidHide asynchronously if installed (for DirectInput/HID devices).
+            if self.suspended_pid.get().is_none() {
+                if let Some((pid, data_dir)) = window_main::active_suspend_target() {
+                    if native_ops::suspend_with_journal(&data_dir, pid).is_ok() {
+                        self.suspended_pid.set(Some(pid));
+                        self.last_heartbeat_ms.set(session_clock::now_ms());
+                        self.heartbeat_pulsing.set(false);
+                        window_main::set_session_paused(true);
+                    }
+                }
+            }
+            if let Some(dir) = window_main::data_dir() {
+                std::thread::spawn(move || {
+                    tbar::hidhide::win32::cloak_on_if_available(&dir);
+                });
+            }
+
+            // Refresh tool process cache and Wi-Fi state asynchronously on open.
+            self.refresh_proc_cache(true);
+            refresh_wifi_async(self.hwnd.get().0 as usize);
+            self.wifi_hovered.set(false);
+            *self.confirm.borrow_mut() = None;
+            self.position_top_center();
+            self.ensure_surface();
+            unsafe {
+                let _ = ShowWindow(self.hwnd.get(), SW_SHOWNOACTIVATE);
+                let _ = SetForegroundWindow(self.hwnd.get());
+                let _ = SetFocus(Some(self.hwnd.get()));
+            }
+        }
+
+        let reduced = native_ops::reduced_motion();
+        self.morph.borrow_mut().start_open(reduced);
+        *self.last_frame.borrow_mut() = Some(Instant::now());
+        self.update_timer();
+        self.render();
+        window_main::play_cue(audio::Cue::Open);
+    }
+
+    fn close(&self) {
+        if !self.morph.borrow().is_visible() {
+            return;
+        }
+        *self.confirm.borrow_mut() = None;
+        let reduced = native_ops::reduced_motion();
+        self.morph.borrow_mut().start_close(reduced);
+        *self.last_frame.borrow_mut() = Some(Instant::now());
+        window_main::play_cue(audio::Cue::Close);
+
+        // Defer resuming the game & restoring foreground until the confirming controller
+        // button (A/B), mouse button, or key (Enter/Space/Esc) is released so the game
+        // never receives the same input that closed the overlay.
+        if self.suspended_pid.get().is_some() || self.fg_before_open.get() != 0 {
+            self.pending_resume.set(true);
+            self.pending_resume_since_ms.set(session_clock::now_ms());
+        }
+
+        if reduced {
+            self.finish_hide_deferred();
+        } else {
+            self.render();
+        }
+    }
+
+    fn inputs_released(&self) -> bool {
+        if window_main::any_pad_button_held() {
+            return false;
+        }
+        unsafe {
+            let vks = [VK_LBUTTON.0 as i32, VK_RETURN.0 as i32, VK_SPACE.0 as i32, VK_ESCAPE.0 as i32];
+            for vk in vks {
+                if (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn try_flush_pending_resume(&self) {
+        if !self.pending_resume.get() {
+            return;
+        }
+        let elapsed = session_clock::now_ms().saturating_sub(self.pending_resume_since_ms.get());
+        // Require at least 80 ms settle time + all confirm inputs released (600 ms safety cap).
+        if (elapsed >= 80 && self.inputs_released()) || elapsed >= 600 {
+            self.pending_resume.set(false);
+            self.resume_and_restore_fg();
+        }
+    }
+
+    fn resume_and_restore_fg(&self) {
+        self.pending_resume.set(false);
+        self.heartbeat_pulsing.set(false);
+        tbar::hidhide::win32::uncloak_async();
+        if let Some(pid) = self.suspended_pid.take() {
+            if let Some(data_dir) = window_main::data_dir() {
+                let _ = native_ops::resume_with_journal(&data_dir, pid);
+            }
+            window_main::set_session_paused(false);
+        }
+        let fg = self.fg_before_open.take();
+        if fg != 0 {
+            native_ops::restore_foreground(fg);
+        }
+    }
+
+    fn finish_hide_deferred(&self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd.get()), TIMER_TICK_ID);
+            let _ = ShowWindow(self.hwnd.get(), SW_HIDE);
+        }
+        self.icons_gpu.borrow_mut().clear();
+        *self.surface.borrow_mut() = None;
+        *self.last_frame.borrow_mut() = None;
+        *self.layout.borrow_mut() = None;
+        window_main::trim_gpu();
+        self.try_flush_pending_resume();
+    }
+
+    fn finish_hide(&self) {
+        // Synchronous uncloak when destroying/quitting so controller is ALWAYS restored before exit.
+        tbar::hidhide::win32::uncloak_sync();
+        self.resume_and_restore_fg();
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd.get()), TIMER_TICK_ID);
+            let _ = ShowWindow(self.hwnd.get(), SW_HIDE);
+        }
+        // Release GPU icon bitmaps and swap chain surface while hidden (RAM discipline).
+        self.icons_gpu.borrow_mut().clear();
+        *self.surface.borrow_mut() = None;
+        *self.last_frame.borrow_mut() = None;
+        *self.layout.borrow_mut() = None;
+        window_main::trim_gpu();
+    }
+
+    fn tick_frame(&self) {
+        self.try_flush_pending_resume();
+        if !self.morph.borrow().is_animating() {
+            return;
+        }
+        let now = Instant::now();
+        let dt_ms = {
+            let mut lf = self.last_frame.borrow_mut();
+            let prev = lf.unwrap_or(now);
+            *lf = Some(now);
+            // Clamp delta so a system hitch or sleep never teleports the spring animation.
+            (now - prev).as_secs_f32() * 1000.0
+        }
+        .clamp(0.0, 50.0);
+        let should_hide = self.morph.borrow_mut().step(dt_ms);
+        if should_hide {
+            self.finish_hide_deferred();
+        } else {
+            self.render();
+        }
+    }
+
+    fn update_timer(&self) {
+        unsafe {
+            if self.morph.borrow().is_visible() {
+                // 20 ms tick during the brief heartbeat resume pulse, 50 ms when active/suspended, else 1s.
+                let ms = if self.heartbeat_pulsing.get() {
+                    20
+                } else if self.live_active.get() || self.suspended_pid.get().is_some() {
+                    50
+                } else {
+                    1000
+                };
+                SetTimer(Some(self.hwnd.get()), TIMER_TICK_ID, ms, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd.get()), TIMER_TICK_ID);
+            }
+        }
+    }
+
+    fn refresh_proc_cache(&self, force: bool) {
+        let now_ms = session_clock::now_ms();
+        if force || now_ms.saturating_sub(self.last_proc_poll_ms.get()) >= 1000 {
+            self.last_proc_poll_ms.set(now_ms);
+            let ab = overlay_tools::win32::afterburner_running();
+            let rtss = overlay_tools::win32::rtss_running();
+            self.cached_ab.set(ab);
+            self.cached_rtss.set(rtss);
+            if !rtss {
+                self.osd_on.set(true);
+            }
+        }
+    }
+
+    fn on_timer(&self) {
+        if !self.morph.borrow().is_visible() {
+            return;
+        }
+        let now_ms = session_clock::now_ms();
+        // Heartbeat Suspend: briefly pulse NtResumeProcess (~20 ms every 4200 ms) so Windows
+        // stays safely under its 5000 ms "Not Responding" ghost-window timeout while minimizing input leaks.
+        if let Some(pid) = self.suspended_pid.get() {
+            let elapsed = now_ms.saturating_sub(self.last_heartbeat_ms.get());
+            if !self.heartbeat_pulsing.get() && elapsed >= 4200 {
+                if native_ops::resume_pid(pid).is_ok() {
+                    self.heartbeat_pulsing.set(true);
+                    self.last_heartbeat_ms.set(now_ms);
+                    self.update_timer();
+                }
+            } else if self.heartbeat_pulsing.get() && elapsed >= 20 {
+                let _ = native_ops::suspend_pid(pid);
+                self.heartbeat_pulsing.set(false);
+                self.last_heartbeat_ms.set(now_ms);
+                self.update_timer();
+            }
+        }
+        // Periodically check for a running game every 2 s if none is tracked yet.
+        if !self.live_active.get() && now_ms.saturating_sub(self.auto_detect_poll_last.get()) >= 2000 {
+            self.auto_detect_poll_last.set(now_ms);
+            window_main::auto_detect_running_game();
+        }
+        self.refresh_proc_cache(false);
+        if !self.morph.borrow().is_animating() {
+            self.render();
+        }
+    }
+
+    fn build_view_data(&self) -> OverlayViewData {
+        let snap = window_main::overlay_snapshot();
+        let ab = self.cached_ab.get();
+        let rtss = self.cached_rtss.get();
+        let tools_running = ab || rtss;
+        let game_running = snap.active_game_id.is_some();
+        self.live_active.set(game_running);
+
+        let actions = ActionColumn::compute(game_running, ab, rtss);
+        let now_ms = session_clock::now_ms();
+        let ls = session_clock::last_session();
+        let badge = compute_session_badge(snap.active_elapsed_secs, ls.as_ref(), now_ms);
+        let (date_text, time_text) = date_time_strings(snap.clock_24h);
+
+        let games: Vec<OverlayGame> = snap
+            .games
+            .into_iter()
+            .map(|g| {
+                let running = snap.active_game_id.as_deref() == Some(g.id.as_str());
+                OverlayGame { game: g, running }
+            })
+            .collect();
+
+        let mut focus = self.focus.borrow().clone();
+        focus.clamp(games.len(), actions.pills.len());
+        *self.focus.borrow_mut() = focus.clone();
+
+        // Keep focused game scrolled into horizontal strip.
+        let mut s_idx = self.scroll_idx.get();
+        if focus.game_idx < s_idx {
+            s_idx = focus.game_idx;
+        } else if focus.game_idx >= s_idx + MAX_VISIBLE_GAMES {
+            s_idx = focus.game_idx + 1 - MAX_VISIBLE_GAMES;
+        }
+        self.scroll_idx.set(s_idx);
+
+        let pulse_t = anim::ping_pong(self.pulse_epoch.elapsed().as_secs_f32(), 1.4);
+        let wifi_enabled = match WIFI_STATE.load(Ordering::Relaxed) {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        };
+
+        OverlayViewData {
+            games,
+            actions,
+            osd_on: self.osd_on.get(),
+            tools_running,
+            tools_busy: TOOLS_BUSY.load(Ordering::Relaxed),
+            wifi_enabled,
+            wifi_busy: WIFI_BUSY.load(Ordering::Relaxed),
+            wifi_hovered: self.wifi_hovered.get(),
+            badge,
+            date_text,
+            time_text,
+            focus,
+            confirm: self.confirm.borrow().clone(),
+            scroll_idx: s_idx,
+            pulse_t,
+        }
+    }
+
+    fn icon_bitmap_for(&self, surf: &Surface, game: &Game) -> Option<ID2D1Bitmap> {
+        let key = icon_source_key(game);
+        if let Some((ck, bmp)) = self.icons_gpu.borrow().get(&game.id) {
+            if *ck == key {
+                return Some(bmp.clone());
+            }
+        }
+        let img = window_main::icon_file_for(game)?;
+        let bmp = wic::decode_circle_pbgra(&img, 128)
+            .ok()
+            .and_then(|pbgra| surf.create_pm_bitmap(&pbgra, 128, 128).ok());
+        if let Some(b) = &bmp {
+            self.icons_gpu.borrow_mut().insert(game.id.clone(), (key, b.clone()));
+        }
+        bmp
+    }
+
+    fn render(&self) {
+        if !self.morph.borrow().is_visible() {
+            return;
+        }
+        if !self.ensure_surface() {
+            return;
+        }
+        let data = self.build_view_data();
+        let (_, _, cw, _) = self.canvas_px();
+
+        let mut icon_map: HashMap<String, ID2D1Bitmap> = HashMap::new();
+        {
+            let Ok(sg) = self.surface.try_borrow() else { return };
+            let Some(surf) = sg.as_ref() else { return };
+            for og in &data.games {
+                if let Some(bmp) = self.icon_bitmap_for(surf, &og.game) {
+                    icon_map.insert(og.game.id.clone(), bmp);
+                }
+            }
+        }
+
+        let morph = self.morph.borrow().clone();
+        let mut reset_surface = false;
+        let layout_out = {
+            let Ok(mut sg) = self.surface.try_borrow_mut() else { return };
+            let Some(surf) = sg.as_mut() else { return };
+            window_main::with_gfx(|gfx| {
+                if surf.begin().is_err() {
+                    reset_surface = true;
+                    return None;
+                }
+                let lay = overlay_view::draw(surf, &gfx.fonts, &data, &morph, cw, &|id| icon_map.get(id).cloned());
+                if surf.end_and_present().is_err() {
+                    reset_surface = true;
+                    return None;
+                }
+                Some(lay)
+            })
+            .flatten()
+        };
+        if reset_surface {
+            self.icons_gpu.borrow_mut().clear();
+            *self.surface.borrow_mut() = None;
+            return;
+        }
+        if let Some(l) = layout_out {
+            *self.layout.borrow_mut() = Some(l);
+        }
+    }
+
+    // ---- Input / navigation -------------------------------------------------
+
+    fn on_gamepad(&self, ev: NavEvent) {
+        if ev == NavEvent::GuideTap {
+            toggle();
+            return;
+        }
+        if self.morph.borrow().phase() == MorphPhase::Closing || self.pending_resume.get() {
+            return;
+        }
+        match ev {
+            NavEvent::GuideTap => {}
+            NavEvent::Back => self.handle_back(),
+            NavEvent::Select => self.handle_select(),
+            NavEvent::Left => self.handle_dir(NavEvent::Left),
+            NavEvent::Right => self.handle_dir(NavEvent::Right),
+            NavEvent::Up => self.handle_dir(NavEvent::Up),
+            NavEvent::Down => self.handle_dir(NavEvent::Down),
+        }
+    }
+
+    fn handle_back(&self) {
+        if self.confirm.borrow_mut().take().is_some() {
+            window_main::play_cue(audio::Cue::Close);
+            self.render();
+        } else {
+            self.close();
+        }
+    }
+
+    fn handle_dir(&self, dir: NavEvent) {
+        // Confirmation cards: Up/Down ONLY (Left/Right ignored!).
+        let has_confirm = self.confirm.borrow().is_some();
+        if has_confirm {
+            let moved = {
+                let mut cb = self.confirm.borrow_mut();
+                match cb.as_mut() {
+                    Some(c) if dir == NavEvent::Up => c.move_up(),
+                    Some(c) if dir == NavEvent::Down => c.move_down(),
+                    _ => false,
+                }
+            };
+            if moved {
+                window_main::play_cue(audio::Cue::Move);
+                self.render();
+            }
+            return;
+        }
+
+        let data = self.build_view_data();
+        let gc = data.games.len();
+        let ac = data.actions.pills.len();
+        let moved = {
+            let mut f = self.focus.borrow_mut();
+            match dir {
+                NavEvent::Left => f.move_left(gc, ac),
+                NavEvent::Right => f.move_right(gc, ac),
+                NavEvent::Up => f.move_up(gc, ac),
+                NavEvent::Down => f.move_down(gc, ac),
+                _ => false,
+            }
+        };
+        if moved {
+            window_main::play_cue(audio::Cue::Move);
+            self.render();
+        }
+    }
+
+    fn handle_select(&self) {
+        let confirm_opt = self.confirm.borrow().clone();
+        if let Some(confirm) = confirm_opt {
+            if confirm.is_danger_focused() {
+                self.execute_confirm(confirm.kind);
+            } else {
+                *self.confirm.borrow_mut() = None;
+                window_main::play_cue(audio::Cue::Close);
+                self.render();
+            }
+            return;
+        }
+
+        let data = self.build_view_data();
+        let focus = self.focus.borrow().clone();
+        match focus.zone {
+            OverlayZone::Wifi => {
+                window_main::play_cue(audio::Cue::Select);
+                toggle_wifi_async(self.hwnd.get().0 as usize);
+                self.render();
+            }
+            OverlayZone::Games => {
+                if let Some(og) = data.games.get(focus.game_idx) {
+                    self.activate_game(&og.game.id, &og.game.name, og.running);
+                }
+            }
+            OverlayZone::Actions => {
+                if let Some(ap) = data.actions.pills.get(focus.action_idx) {
+                    self.activate_action(*ap);
+                }
+            }
+        }
+    }
+
+    fn activate_game(&self, id: &str, name: &str, is_running: bool) {
+        if is_running {
+            // Close overlay, resume game & focus it.
+            self.close();
+            return;
+        }
+        let snap = window_main::overlay_snapshot();
+        if snap.active_game_id.is_some() {
+            // Safe Switch confirmation card (Cancel default bottom focus).
+            *self.confirm.borrow_mut() = Some(ConfirmCard::switch_to(id.to_string(), name.to_string()));
+            window_main::play_cue(audio::Cue::Open);
+            self.render();
+        } else {
+            // Clear fg_before_open so close never steals focus back from the newly launched game!
+            self.fg_before_open.set(0);
+            window_main::launch_from_overlay(id);
+            self.close();
+        }
+    }
+
+    fn activate_action(&self, ap: ActionPill) {
+        match ap {
+            ActionPill::Osd => {
+                if native_ops::send_ctrl_q().is_ok() {
+                    self.osd_on.set(!self.osd_on.get());
+                    window_main::play_cue(audio::Cue::Select);
+                }
+                self.render();
+            }
+            ActionPill::RtssToggle => {
+                if TOOLS_BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                    let currently_running = self.cached_ab.get() || self.cached_rtss.get();
+                    let (ab_path, rtss_path) = window_main::settings_tool_paths();
+                    let hwnd_usize = self.hwnd.get().0 as usize;
+                    window_main::cancel_auto_close_from_overlay();
+                    self.osd_on.set(true);
+                    window_main::play_cue(if currently_running { audio::Cue::Close } else { audio::Cue::Select });
+                    self.render();
+                    std::thread::spawn(move || {
+                        if currently_running {
+                            overlay_tools::win32::exit_tools_now();
+                        } else {
+                            overlay_tools::win32::launch_tools_both(&ab_path, &rtss_path);
+                            // Brief settle delay so immediate re-poll sees the newly spawned processes.
+                            std::thread::sleep(std::time::Duration::from_millis(350));
+                        }
+                        TOOLS_BUSY.store(false, Ordering::SeqCst);
+                        post_refresh(hwnd_usize);
+                    });
+                }
+            }
+            ActionPill::ForceKill => {
+                let snap = window_main::overlay_snapshot();
+                if let Some(gid) = snap.active_game_id {
+                    let gname = snap
+                        .games
+                        .iter()
+                        .find(|g| g.id == gid)
+                        .map(|g| g.name.clone())
+                        .unwrap_or_else(|| "Game".into());
+                    *self.confirm.borrow_mut() = Some(ConfirmCard::quit(gid, gname));
+                    window_main::play_cue(audio::Cue::Open);
+                    self.render();
+                }
+            }
+        }
+    }
+
+    fn execute_confirm(&self, kind: ConfirmKind) {
+        *self.confirm.borrow_mut() = None;
+        match kind {
+            ConfirmKind::Quit { .. } => {
+                // Clear suspended PID BEFORE force killing so close doesn't try to resume a killed process.
+                self.suspended_pid.set(None);
+                self.heartbeat_pulsing.set(false);
+                if let Some(d) = window_main::data_dir() {
+                    let _ = tbar::suspend_journal::clear(&d);
+                }
+                window_main::set_session_paused(false);
+                window_main::force_kill_from_overlay();
+                self.fg_before_open.set(0);
+                self.render();
+            }
+            ConfirmKind::Switch { game_id, .. } => {
+                self.suspended_pid.set(None);
+                self.heartbeat_pulsing.set(false);
+                if let Some(d) = window_main::data_dir() {
+                    let _ = tbar::suspend_journal::clear(&d);
+                }
+                window_main::set_session_paused(false);
+                self.fg_before_open.set(0);
+                window_main::switch_from_overlay(&game_id);
+                self.close();
+            }
+        }
+    }
+
+    fn on_mouse_down(&self, x_px: i32, y_px: i32) {
+        if self.morph.borrow().phase() == MorphPhase::Closing || self.pending_resume.get() {
+            return;
+        }
+        let k = 96.0 / self.dpi.get().max(96) as f32;
+        let (x, y) = (x_px as f32 * k, y_px as f32 * k);
+        let (on_pill, hit) = {
+            let lb = self.layout.borrow();
+            let Some(l) = lb.as_ref() else { return };
+            (l.hit_pill(x, y), l.hit_at(x, y))
+        };
+        if !on_pill {
+            self.close();
+            return;
+        }
+        let Some(hit) = hit else { return };
+        match hit {
+            OverlayHit::Wifi => {
+                self.focus.borrow_mut().zone = OverlayZone::Wifi;
+                window_main::play_cue(audio::Cue::Select);
+                toggle_wifi_async(self.hwnd.get().0 as usize);
+                self.render();
+            }
+            OverlayHit::ConfirmDanger => {
+                let c = self.confirm.borrow().clone();
+                if let Some(c) = c {
+                    self.execute_confirm(c.kind);
+                }
+            }
+            OverlayHit::ConfirmCancel => {
+                *self.confirm.borrow_mut() = None;
+                window_main::play_cue(audio::Cue::Close);
+                self.render();
+            }
+            OverlayHit::Game(id) => {
+                let data = self.build_view_data();
+                if let Some((idx, og)) = data.games.iter().enumerate().find(|(_, g)| g.game.id == id) {
+                    self.focus.borrow_mut().zone = OverlayZone::Games;
+                    self.focus.borrow_mut().game_idx = idx;
+                    self.activate_game(&og.game.id, &og.game.name, og.running);
+                }
+            }
+            OverlayHit::Action(ap) => {
+                self.activate_action(ap);
+            }
+        }
+    }
+
+    fn on_mouse_move(&self, x_px: i32, y_px: i32) {
+        if self.confirm.borrow().is_some() || self.morph.borrow().phase() == MorphPhase::Closing || self.pending_resume.get() {
+            return;
+        }
+        let k = 96.0 / self.dpi.get().max(96) as f32;
+        let (x, y) = (x_px as f32 * k, y_px as f32 * k);
+        let hit = self.layout.borrow().as_ref().and_then(|l| l.hit_at(x, y));
+        let now_wifi_hover = matches!(hit, Some(OverlayHit::Wifi));
+        if self.wifi_hovered.get() != now_wifi_hover {
+            self.wifi_hovered.set(now_wifi_hover);
+            self.render();
+        }
+        let Some(hit) = hit else { return };
+        let data = self.build_view_data();
+        let changed = match hit {
+            OverlayHit::Wifi => {
+                let mut f = self.focus.borrow_mut();
+                let diff = f.zone != OverlayZone::Wifi;
+                f.zone = OverlayZone::Wifi;
+                diff
+            }
+            OverlayHit::Game(id) => {
+                if let Some(idx) = data.games.iter().position(|g| g.game.id == id) {
+                    let mut f = self.focus.borrow_mut();
+                    let diff = f.zone != OverlayZone::Games || f.game_idx != idx;
+                    f.zone = OverlayZone::Games;
+                    f.game_idx = idx;
+                    diff
+                } else {
+                    false
+                }
+            }
+            OverlayHit::Action(ap) => {
+                if let Some(idx) = data.actions.pills.iter().position(|p| *p == ap) {
+                    let mut f = self.focus.borrow_mut();
+                    let diff = f.zone != OverlayZone::Actions || f.action_idx != idx;
+                    f.zone = OverlayZone::Actions;
+                    f.action_idx = idx;
+                    diff
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if changed {
+            window_main::play_cue(audio::Cue::Move);
+            self.render();
+        }
+    }
+
+    fn on_key_down(&self, vk: u32) {
+        if self.morph.borrow().phase() == MorphPhase::Closing || self.pending_resume.get() {
+            return;
+        }
+        match vk {
+            x if x == VK_ESCAPE.0 as u32 => self.handle_back(),
+            x if x == VK_LEFT.0 as u32 => self.handle_dir(NavEvent::Left),
+            x if x == VK_RIGHT.0 as u32 => self.handle_dir(NavEvent::Right),
+            x if x == VK_UP.0 as u32 => self.handle_dir(NavEvent::Up),
+            x if x == VK_DOWN.0 as u32 => self.handle_dir(NavEvent::Down),
+            x if x == VK_RETURN.0 as u32 || x == VK_SPACE.0 as u32 => self.handle_select(),
+            x if x == VK_TAB.0 as u32 => {
+                if self.confirm.borrow().is_some() {
+                    let moved = {
+                        let mut cb = self.confirm.borrow_mut();
+                        if let Some(c) = cb.as_mut() {
+                            if c.is_danger_focused() { c.move_down() } else { c.move_up() }
+                        } else {
+                            false
+                        }
+                    };
+                    if moved {
+                        window_main::play_cue(audio::Cue::Move);
+                        self.render();
+                    }
+                } else {
+                    let data = self.build_view_data();
+                    let mut f = self.focus.borrow_mut();
+                    f.zone = match f.zone {
+                        OverlayZone::Games => {
+                            if !data.actions.is_empty() { OverlayZone::Actions } else { OverlayZone::Wifi }
+                        }
+                        OverlayZone::Actions => OverlayZone::Wifi,
+                        OverlayZone::Wifi => {
+                            if !data.games.is_empty() {
+                                OverlayZone::Games
+                            } else if !data.actions.is_empty() {
+                                OverlayZone::Actions
+                            } else {
+                                OverlayZone::Wifi
+                            }
+                        }
+                    };
+                    window_main::play_cue(audio::Cue::Move);
+                    drop(f);
+                    self.render();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                let _ = windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None);
+                OVERLAY.with(|o| o.render());
+                return LRESULT(0);
+            }
+            WM_KEYDOWN => {
+                OVERLAY.with(|o| o.on_key_down(wparam.0 as u32));
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam.0 & 0xffff) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+                OVERLAY.with(|o| o.on_mouse_down(x, y));
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                let x = (lparam.0 & 0xffff) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+                OVERLAY.with(|o| o.on_mouse_move(x, y));
+                return LRESULT(0);
+            }
+            WM_TIMER => {
+                OVERLAY.with(|o| o.on_timer());
+                return LRESULT(0);
+            }
+            WM_OVERLAY_REFRESH => {
+                OVERLAY.with(|o| {
+                    if o.morph.borrow().is_visible() {
+                        o.refresh_proc_cache(true);
+                        o.render();
+                    }
+                });
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                OVERLAY.with(|o| o.finish_hide());
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+fn refresh_wifi_async(hwnd_usize: usize) {
+    if WIFI_BUSY.load(Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(move || {
+        if let Some((_name, enabled)) = overlay_tools::win32::query_wifi_enabled() {
+            WIFI_STATE.store(if enabled { 1 } else { 2 }, Ordering::Relaxed);
+            post_refresh(hwnd_usize);
+        }
+    });
+}
+
+fn toggle_wifi_async(hwnd_usize: usize) {
+    if WIFI_BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return;
+    }
+    std::thread::spawn(move || {
+        if let Some((name, enabled)) = overlay_tools::win32::query_wifi_enabled() {
+            let next = !enabled;
+            match overlay_tools::win32::set_wifi_enabled(&name, next) {
+                Ok(()) => WIFI_STATE.store(if next { 1 } else { 2 }, Ordering::Relaxed),
+                Err(e) => {
+                    let _ = tbar::event_bus::global().error(format!("Wi-Fi toggle failed: {e}"));
+                }
+            }
+        }
+        WIFI_BUSY.store(false, Ordering::SeqCst);
+        post_refresh(hwnd_usize);
+    });
+}
