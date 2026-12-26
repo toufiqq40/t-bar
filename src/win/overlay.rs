@@ -751,7 +751,12 @@ impl OverlayState {
         }
         self.refresh_proc_cache(false);
         if !self.morph.borrow().is_animating() {
-            self.render_if_dirty();
+            if self.live_active.get() {
+                // Keep the LIVE badge dot pulse smooth while a game is active.
+                self.render();
+            } else {
+                self.render_if_dirty();
+            }
         }
     }
 
@@ -777,7 +782,17 @@ impl OverlayState {
         self.cached_ab.get().hash(&mut h);
         self.cached_rtss.get().hash(&mut h);
         self.osd_on.get().hash(&mut h);
+        TOOLS_BUSY.load(Ordering::Relaxed).hash(&mut h);
+        WIFI_BUSY.load(Ordering::Relaxed).hash(&mut h);
         WIFI_STATE.load(Ordering::Relaxed).hash(&mut h);
+        if let Ok(cand) = self.add_game_candidate.try_borrow() {
+            cand.is_some().hash(&mut h);
+            if let Some((pid, name, exe)) = cand.as_ref() {
+                pid.hash(&mut h);
+                name.hash(&mut h);
+                exe.hash(&mut h);
+            }
+        }
         self.wifi_hovered.get().hash(&mut h);
         self.overflow_page.get().hash(&mut h);
         self.confirm.borrow().is_some().hash(&mut h);

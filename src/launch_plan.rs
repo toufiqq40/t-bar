@@ -15,11 +15,6 @@ pub struct LaunchPlan {
     pub tracked_exe: Option<PathBuf>,
 }
 
-/// Compare executable paths ignoring case, surrounding quotes, and `/` vs `\` separators.
-pub fn same_exe_path(a: &str, b: &str) -> bool {
-    normalize_exe_path(a) == normalize_exe_path(b)
-}
-
 pub fn normalize_exe_path(p: &str) -> String {
     p.trim()
         .trim_matches('"')
@@ -95,12 +90,12 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn path_comparison_is_case_and_separator_insensitive() {
-        assert!(same_exe_path(r"C:\Games\Halo\Halo.exe", r"c:\games\halo\halo.EXE"));
-        assert!(same_exe_path(r#""C:\Games\a\b.exe""#, "c:/games/a/b.exe"));
-        assert!(same_exe_path("  D:\\x.exe  ", "d:\\X.EXE"));
-        assert!(!same_exe_path(r"C:\Games\a.exe", r"C:\Games\ab.exe"));
-        assert!(!same_exe_path(r"C:\Games1\a.exe", r"C:\Games\a.exe"));
+    fn path_normalization_is_case_and_separator_insensitive() {
+        assert_eq!(normalize_exe_path(r"C:\Games\Halo\Halo.exe"), normalize_exe_path(r"c:\games\halo\halo.EXE"));
+        assert_eq!(normalize_exe_path(r#""C:\Games\a\b.exe""#), normalize_exe_path("c:/games/a/b.exe"));
+        assert_eq!(normalize_exe_path("  D:\\x.exe  "), normalize_exe_path("d:\\X.EXE"));
+        assert_ne!(normalize_exe_path(r"C:\Games\a.exe"), normalize_exe_path(r"C:\Games\ab.exe"));
+        assert_ne!(normalize_exe_path(r"C:\Games1\a.exe"), normalize_exe_path(r"C:\Games\a.exe"));
     }
 
     #[test]

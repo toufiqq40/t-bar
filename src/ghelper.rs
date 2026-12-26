@@ -10,7 +10,7 @@ pub const COOLDOWN_HOLD_MS: u64 = 3_000;
 pub const AC_SETTLE_MS: u64 = 1_500;
 /// Wait this long after sending a restore hotkey before retrying if `config.json` still hasn't updated.
 pub const RESTORE_VERIFY_TIMEOUT_MS: u64 = 5_000;
-/// Give up verifying and clean up the persisted file after this many retries on AC.
+/// Stop retrying in the current session after this many retries on AC (keeps `ghelper_restore.json` for next launch).
 pub const MAX_RESTORE_RETRIES: u8 = 5;
 pub const SAVED_MODE_FILE: &str = "ghelper_restore.json";
 
@@ -87,11 +87,8 @@ pub fn save_saved_mode(dir: &Path, mode: GHelperMode) -> std::io::Result<()> {
     let path = dir.join(SAVED_MODE_FILE);
     let tmp = dir.join(format!("{SAVED_MODE_FILE}.tmp"));
     let body = format!(r#"{{"saved_mode":{}}}"#, mode.to_config_int());
-    std::fs::write(&tmp, body)?;
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
-    std::fs::rename(&tmp, &path)
+    crate::storage::write_atomic_public(&path, &tmp, body.as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
 }
 
 /// Delete `dir/ghelper_restore.json` after the saved mode has been restored.
@@ -108,7 +105,7 @@ pub enum GHelperAction {
     SwitchTurbo,
     /// Restore the saved AC mode after CPU stayed below 50 °C for 3 s (only emitted on AC).
     Restore(GHelperMode),
-    /// Exhausted `MAX_RESTORE_RETRIES` without confirmation; clean up the persisted file.
+    /// Exhausted `MAX_RESTORE_RETRIES` without confirmation; stop retrying for now (keep persisted file).
     RestoreAbandoned,
 }
 
@@ -200,12 +197,6 @@ impl GHelperController {
         false
     }
 
-    /// Confirm that G-Helper's `config.json` now matches the restored mode and return to `Idle`.
-    pub fn confirm_restored(&mut self) {
-        if matches!(self.state, State::VerifyingRestore { .. }) {
-            self.state = State::Idle;
-        }
-    }
 
     /// Seed a pending restore loaded from disk on startup (ignores `Turbo`).
     pub fn restore_pending(&mut self, mode: GHelperMode) {
@@ -407,7 +398,7 @@ mod tests {
         assert_eq!(c.tick(9999, false, true, Some(48.0)), GHelperAction::None);
         assert_eq!(c.tick(10000, false, true, Some(48.0)), GHelperAction::Restore(GHelperMode::Balanced));
         assert!(c.is_busy());
-        c.confirm_restored();
+        assert!(c.try_confirm_restore(10000, true, Some(GHelperMode::Balanced)));
         assert!(!c.is_busy());
     }
 
@@ -515,7 +506,7 @@ mod tests {
         assert_eq!(c.tick(17500, false, true, Some(45.0)), GHelperAction::Restore(GHelperMode::Silent));
 
         // Confirm config.json updated -> goes Idle
-        c.confirm_restored();
+        assert!(c.try_confirm_restore(17500, true, Some(GHelperMode::Silent)));
         assert_eq!(c.verifying_restore_mode(), None);
         assert!(!c.is_busy());
     }
@@ -549,7 +540,11 @@ mod tests {
     }
 
     #[test]
-    fn restore_gives_up_after_max_retries() {
+    fn restore_gives_up_after_max_retries_but_keeps_saved_file() {
+        let td = crate::testutil::TempDir::new("ghelper_abandon");
+        let dir = td.path();
+        save_saved_mode(dir, GHelperMode::Balanced).unwrap();
+
         let mut c = GHelperController::new();
         c.restore_pending(GHelperMode::Balanced);
 
@@ -566,5 +561,7 @@ mod tests {
         t += RESTORE_VERIFY_TIMEOUT_MS;
         assert_eq!(c.tick(t, false, true, Some(45.0)), GHelperAction::RestoreAbandoned);
         assert!(!c.is_busy());
+        // File must stay on disk until confirmation succeeds (so next launch tries again).
+        assert_eq!(load_saved_mode(dir), Some(GHelperMode::Balanced));
     }
 }

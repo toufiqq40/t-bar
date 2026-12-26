@@ -180,16 +180,6 @@ pub enum Dir4 {
     Right,
 }
 
-impl Dir4 {
-    pub fn to_nav(self) -> crate::gamepad::NavEvent {
-        match self {
-            Dir4::Up => crate::gamepad::NavEvent::Up,
-            Dir4::Down => crate::gamepad::NavEvent::Down,
-            Dir4::Left => crate::gamepad::NavEvent::Left,
-            Dir4::Right => crate::gamepad::NavEvent::Right,
-        }
-    }
-}
 
 /// Sort order: running first -> `last_played` desc -> `playtime_seconds` desc -> name A-Z.
 /// Returns indices into `games`.

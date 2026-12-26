@@ -6,7 +6,7 @@ A lightweight native Windows 10/11 (x64) game launcher and controller overlay wr
 
 - **Main Launcher:** Game library grid with playtime tracking, Add/Edit/Remove modals, native file pickers, portable `games.json` + `icons_cache\` stored beside `T-BAR.exe`, and system-tray residency (close hides to tray).
 - **Dynamic Island Overlay Bar:** Top-center transparent overlay (`WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP`) toggled with a short **Guide/Home** tap (`< 600 ms`, polled every 20 ms for responsive detection) or from the tray menu. Uses heartbeat suspend (`NtSuspendProcess` + crash-safe `suspend_journal.json`) so controller input never leaks into a running game.
-- **Auto-Detect Running Games:** Detects library games started outside T-BAR on Launcher open, on Game Bar open, and every 3 seconds in the background (even while hidden in the tray). Attaches playtime tracking and auto-launches MSI Afterburner minimized.
+- **Auto-Detect Running Games:** Detects library games started outside T-BAR on Launcher open, on Game Bar open, and every 5 seconds in the background (even while hidden in the tray). Attaches playtime tracking and auto-launches MSI Afterburner minimized.
 - **Automatic Uninstalled Game Cleanup:** Only when opening the Launcher or Game Bar, removes entries whose executable no longer exists on a mounted drive along with their history and cached PNG icon in `icons_cache\`.
 - **Automatic G-Helper AC Mode Switching:**
   - Switches G-Helper to **Turbo** (`Ctrl+Shift+Alt+F18`) when a library game is running on AC, saving the current AC mode from `%APPDATA%\GHelper\config.json`.

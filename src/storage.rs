@@ -101,6 +101,7 @@ impl Storage {
         self.dir.join(GAMES_TMP)
     }
     /// True if any atomic-save temp file (`games.json.*.tmp` or legacy `games.json.tmp`) remains.
+    #[cfg(test)]
     pub fn has_leftover_tmp(&self) -> bool {
         if self.tmp_path().exists() {
             return true;

@@ -5,8 +5,6 @@
 
 use std::time::Duration;
 
-/// Poll interval while a game session is active (200 ms, per spec).
-pub const POLL_INTERVAL_MS: u32 = 200;
 /// If a bootstrap exits and the tracked game never appears within 120 s -> failed handoff.
 pub const HANDOFF_TIMEOUT: Duration = Duration::from_secs(120);
 

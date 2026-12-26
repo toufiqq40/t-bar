@@ -63,11 +63,6 @@ impl ModalControl {
         Self::from_index(next)
     }
 
-    pub fn from_index_wrap(i: isize) -> Self {
-        let n = MODAL_CONTROLS_COUNT as isize;
-        Self::from_index(((i % n + n) % n) as usize)
-    }
-
     pub fn is_text(self) -> bool {
         matches!(self, Self::Name | Self::Exe | Self::Logo | Self::Args | Self::WorkDir | Self::Tracked | Self::Playtime)
     }
@@ -157,10 +152,6 @@ impl GameForm {
         if let Some(f) = self.field_mut(c) {
             f.focus();
         }
-    }
-
-    pub fn playtime_edited(&self) -> bool {
-        resolve_playtime(0, &self.playtime_start_text, &self.playtime.text).edited
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -263,17 +254,6 @@ impl SettingsForm {
         }
     }
 
-    /// Background refresh from storage: MUST NOT overwrite unsaved edits (especially Browse picks).
-    pub fn sync_from_saved(&mut self, s: &Settings) {
-        if self.dirty {
-            return;
-        }
-        self.auto_start = s.auto_start;
-        self.clock_24h = s.clock_24h;
-        self.afterburner = TextField::new(s.afterburner_path.clone(), Filter::Text);
-        self.rtss = TextField::new(s.rtss_path.clone(), Filter::Text);
-    }
-
     pub fn set_afterburner(&mut self, path: String) {
         if self.afterburner.text != path {
             self.afterburner = TextField::new(path, Filter::Text);
@@ -357,15 +337,6 @@ impl ModalKind {
         }
     }
 
-    pub fn set_focus_index(&mut self, idx: usize) {
-        match self {
-            ModalKind::Game(f) => {
-                let c = ModalControl::from_index(idx);
-                f.focus_control(c);
-            }
-            ModalKind::ConfirmRemove { focus, .. } => *focus = idx.min(1),
-        }
-    }
 
     pub fn is_game_form(&self) -> bool {
         matches!(self, ModalKind::Game(_))
@@ -407,7 +378,6 @@ mod tests {
     fn modal_controls_wrap_both_directions() {
         assert_eq!(ModalControl::Name.step(false), ModalControl::Save);
         assert_eq!(ModalControl::Save.step(true), ModalControl::Name);
-        assert_eq!(ModalControl::from_index_wrap(-1), ModalControl::Save);
         assert!(ModalControl::Playtime.is_text());
         assert!(!ModalControl::Save.is_text());
     }
@@ -453,7 +423,6 @@ mod tests {
 
         let saved = f.apply_to(&base, Some(&latest)).unwrap();
         assert_eq!(saved.playtime_seconds, 5400, "concurrent playtime must be preserved!");
-        assert!(!f.playtime_edited());
     }
 
     #[test]
@@ -464,7 +433,6 @@ mod tests {
         let mut f = GameForm::for_edit(&base);
         f.playtime = TextField::new("2.5", Filter::Number);
         f.args = TextField::new("   ", Filter::Text);
-        assert!(f.playtime_edited());
         let saved = f.apply_to(&base, Some(&base)).unwrap();
         assert_eq!(saved.playtime_seconds, 9000);
         assert_eq!(saved.args, None, "whitespace-only args become None");
@@ -496,25 +464,4 @@ mod tests {
         assert_eq!(g.logo_path, None);
     }
 
-    #[test]
-    fn settings_browse_picks_survive_background_refresh() {
-        let mut s = Settings::default();
-        let mut f = SettingsForm::from_settings(&s);
-        // User browses a new Afterburner path -> dirty = true
-        f.set_afterburner(r"D:\Tools\MSIAfterburner.exe".into());
-        assert!(f.dirty);
-
-        // Background refresh happens (e.g. library updated because a game ended)
-        s.clock_24h = true;
-        f.sync_from_saved(&s);
-
-        assert_eq!(f.afterburner.text, r"D:\Tools\MSIAfterburner.exe", "unsaved Browse pick must survive!");
-        assert!(!f.to_settings().clock_24h, "unsaved form toggle also kept");
-
-        // Once saved (dirty=false), sync works again
-        let saved = f.to_settings();
-        f.dirty = false;
-        f.sync_from_saved(&saved);
-        assert_eq!(f.afterburner.text, r"D:\Tools\MSIAfterburner.exe");
-    }
 }

@@ -715,9 +715,7 @@ impl App {
                 }
             }
             tbar::ghelper::GHelperAction::RestoreAbandoned => {
-                if let Some(s) = self.storage.borrow().as_ref() {
-                    tbar::ghelper::clear_saved_mode(s.dir());
-                }
+                // Stop retrying for this session, but keep ghelper_restore.json so next launch retries.
             }
         }
     }
