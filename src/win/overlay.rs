@@ -761,6 +761,12 @@ impl OverlayState {
         let mut h = DefaultHasher::new();
         let snap = window_main::overlay_snapshot();
         snap.games.len().hash(&mut h);
+        for g in &snap.games {
+            g.id.hash(&mut h);
+            g.name.hash(&mut h);
+            g.exe_path.hash(&mut h);
+            g.logo_path.hash(&mut h);
+        }
         snap.clock_24h.hash(&mut h);
         snap.active_game_id.hash(&mut h);
         snap.active_elapsed_secs.hash(&mut h);
@@ -786,8 +792,9 @@ impl OverlayState {
         if self.last_render_key.get() == Some(key) {
             return;
         }
-        self.last_render_key.set(Some(key));
-        self.render();
+        if self.render() {
+            self.last_render_key.set(Some(key));
+        }
     }
 
     fn build_view_data(&self) -> OverlayViewData {
@@ -876,12 +883,12 @@ impl OverlayState {
         bmp
     }
 
-    fn render(&self) {
+    fn render(&self) -> bool {
         if !self.morph.borrow().is_visible() {
-            return;
+            return false;
         }
         if !self.ensure_surface() {
-            return;
+            return false;
         }
         let data = self.build_view_data();
         self.last_overflow_page.set(data.overflow_page);
@@ -891,8 +898,8 @@ impl OverlayState {
 
         let mut icon_map: HashMap<String, ID2D1Bitmap> = HashMap::new();
         {
-            let Ok(sg) = self.surface.try_borrow() else { return };
-            let Some(surf) = sg.as_ref() else { return };
+            let Ok(sg) = self.surface.try_borrow() else { return false };
+            let Some(surf) = sg.as_ref() else { return false };
             for og in &data.games {
                 if let Some(bmp) = self.icon_bitmap_for(surf, &og.game) {
                     icon_map.insert(og.game.id.clone(), bmp);
@@ -903,8 +910,8 @@ impl OverlayState {
         let morph = self.morph.borrow().clone();
         let mut reset_surface = false;
         let layout_out = {
-            let Ok(mut sg) = self.surface.try_borrow_mut() else { return };
-            let Some(surf) = sg.as_mut() else { return };
+            let Ok(mut sg) = self.surface.try_borrow_mut() else { return false };
+            let Some(surf) = sg.as_mut() else { return false };
             window_main::with_gfx(|gfx| {
                 if surf.begin().is_err() {
                     reset_surface = true;
@@ -922,8 +929,9 @@ impl OverlayState {
         if reset_surface {
             self.icons_gpu.borrow_mut().clear();
             *self.surface.borrow_mut() = None;
+            self.last_render_key.set(None);
             window_main::reset_gpu_from_overlay();
-            return;
+            return false;
         }
         if let Some(l) = layout_out {
             let mut wr = RECT::default();
@@ -935,7 +943,9 @@ impl OverlayState {
                 PILL_BOTTOM.store(wr.top + (l.pill_rect[3] * scale).ceil() as i32, Ordering::Relaxed);
             }
             *self.layout.borrow_mut() = Some(l);
+            return true;
         }
+        false
     }
 
     // ---- Input / navigation -------------------------------------------------
