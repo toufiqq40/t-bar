@@ -1,1 +1,8 @@
 /target
+/games.json
+/icons_cache/
+/suspend_journal.json
+/ghelper_restore.json
+*.tmp
+*.bak
+*.exe

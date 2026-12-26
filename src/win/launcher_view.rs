@@ -854,11 +854,6 @@ fn draw_modal(s: &mut Surface, dw: &IDWriteFactory, fonts: &Fonts, m: &ModalKind
             "Only removes it from your T-BAR library. Your game files on disk stay untouched.".to_string(),
             "Remove",
         ),
-        ModalKind::ConfirmSwitch { new_game, running_name, .. } => (
-            format!("Switch to {}?", new_game.name),
-            format!("{} is running and will be closed (playtime saved) to launch this game.", running_name),
-            "Quit & Switch",
-        ),
         ModalKind::Game(_) => unreachable!(),
     };
     s.text(&title, &fonts.brand, rect(p[0] + 26.0, p[1] + 20.0, p[2] - 26.0, p[1] + 50.0), rgba(WHITE, 1.0));

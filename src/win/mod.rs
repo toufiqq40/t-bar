@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use single_instance::Acquire;
 use tbar::model::Library;
-use tbar::storage::{LoadSource, Storage};
+use tbar::storage::Storage;
 
 struct ComGuard;
 
@@ -80,12 +80,7 @@ pub fn run() {
     });
 
     // Crash recovery: auto-resume any game left suspended by a previous crash (identity checked).
-    let recovered = native_ops::recover_journal_at_startup(storage.dir());
-    for outcome in recovered {
-        if let tbar::suspend_journal::RecoveryOutcome::ResumeFailed(e, msg) = outcome {
-            tbar::event_bus::global().error(format!("Could not auto-resume {} (PID {}): {}", e.exe_path, e.pid, msg));
-        }
-    }
+    let _ = native_ops::recover_journal_at_startup(storage.dir());
 
     if let Err(e) = window_main::create(args.minimized, storage, lib, save_locked) {
         unsafe {
@@ -94,9 +89,7 @@ pub fn run() {
         return;
     }
 
-    if let Err(e) = overlay::create() {
-        tbar::event_bus::global().error(format!("Could not create overlay bar: {e}"));
-    }
+    let _ = overlay::create();
 
     message_loop();
     drop(com_guard);
@@ -114,15 +107,9 @@ fn boot_storage() -> (Storage, Library, bool) {
     // If `<exe_dir>\games.json` does not exist yet, import once from `%LOCALAPPDATA%\com.local.tbar`.
     let legacy = Storage::from_local_app_data().ok().map(|s| s.dir().to_path_buf());
     match storage.load_or_migrate(legacy.as_deref()) {
-        Ok(loaded) => {
-            if let LoadSource::Migrated { .. } = loaded.source {
-                tbar::event_bus::global().publish(tbar::event_bus::Event::LibraryUpdated);
-            }
-            (storage, loaded.library, false)
-        }
+        Ok(loaded) => (storage, loaded.library, false),
         Err(e) => {
             let msg = e.to_string();
-            tbar::event_bus::global().error(&msg);
             unsafe {
                 MessageBoxW(None, &HSTRING::from(&msg), w!("T-BAR — game library problem"), MB_OK | MB_ICONERROR);
             }

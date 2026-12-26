@@ -215,11 +215,17 @@ impl MorphState {
     /// Interpolated pill rect `(w, h, corner_radius)` from `4x4` dot to `(target_w, target_h, target_r)`.
     /// Uses asymmetric X/Y spring curves to replicate the iconic iOS Dynamic Island expansion.
     pub fn pill_dims(&self, target_w: f32, target_h: f32, target_r: f32) -> (f32, f32, f32) {
-        let s = self.sample();
-        let w = lerp(DOT_SIZE, target_w.max(DOT_SIZE), s.eased_x).max(DOT_SIZE);
-        let h = lerp(DOT_SIZE, target_h.max(DOT_SIZE), s.eased_y).max(DOT_SIZE);
+        self.sample().pill_dims(target_w, target_h, target_r)
+    }
+}
+
+impl MorphSample {
+    /// Interpolated pill rect `(w, h, corner_radius)` using this already-computed sample.
+    pub fn pill_dims(&self, target_w: f32, target_h: f32, target_r: f32) -> (f32, f32, f32) {
+        let w = lerp(DOT_SIZE, target_w.max(DOT_SIZE), self.eased_x).max(DOT_SIZE);
+        let h = lerp(DOT_SIZE, target_h.max(DOT_SIZE), self.eased_y).max(DOT_SIZE);
         // Keep capsule rounding while compact, relaxing into `target_r` as the pill expands.
-        let r = lerp(DOT_SIZE * 0.5, target_r, s.eased_y.clamp(0.0, 1.0)).min(h * 0.5).min(w * 0.5);
+        let r = lerp(DOT_SIZE * 0.5, target_r, self.eased_y.clamp(0.0, 1.0)).min(h * 0.5).min(w * 0.5);
         (w, h, r)
     }
 }

@@ -761,7 +761,7 @@ impl OverlayState {
 
         let mut focus = self.focus.borrow().clone();
         if overflow {
-            let overflow_count = games.len().saturating_sub(PAGE0_MAX_GAMES).min(overlay_view::MAX_OVERFLOW_ROWS * overlay_view::OVERFLOW_COLS);
+            let overflow_count = overlay_view::overflow_count(games.len());
             focus.zone = OverlayZone::Games;
             if focus.game_idx >= overflow_count {
                 focus.game_idx = overflow_count.saturating_sub(1);
@@ -934,7 +934,7 @@ impl OverlayState {
 
         let data = self.build_view_data();
         let moved = if data.overflow_page {
-            let overflow_count = data.games.len().saturating_sub(PAGE0_MAX_GAMES);
+            let overflow_count = overlay_view::overflow_count(data.games.len());
             let mut f = self.focus.borrow_mut();
             match dir {
                 NavEvent::Left => f.move_overflow(-1, 0, overflow_count, OVERFLOW_COLS),
@@ -1143,10 +1143,6 @@ impl OverlayState {
                     }
                     window_main::set_session_paused(false);
                     self.fg_before_open.set(0);
-                } else {
-                    let _ = tbar::event_bus::global().error(
-                        "Could not terminate the game process; suspend recovery journal kept intact.".to_string(),
-                    );
                 }
                 self.render();
             }
@@ -1468,9 +1464,7 @@ fn toggle_wifi_async(hwnd_usize: usize) {
             let next = !enabled;
             match overlay_tools::win32::set_wifi_enabled(&name, next) {
                 Ok(()) => WIFI_STATE.store(if next { 1 } else { 2 }, Ordering::Relaxed),
-                Err(e) => {
-                    let _ = tbar::event_bus::global().error(format!("Wi-Fi toggle failed: {e}"));
-                }
+                Err(_) => {}
             }
         }
         post_refresh_kind(hwnd_usize, REFRESH_WIFI_ONLY, 0);

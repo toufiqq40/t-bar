@@ -43,6 +43,11 @@ pub const CONFIRM_GAP: f32 = 8.0;
 pub const PAGE0_MAX_GAMES: usize = tbar::overlay_state::PAGE0_MAX_GAMES;
 pub const OVERFLOW_COLS: usize = tbar::overlay_state::OVERFLOW_COLS;
 pub const MAX_OVERFLOW_ROWS: usize = 4; // fits up to 23 games total (3 on Page 0 + 20 remaining)
+
+/// Number of games shown on the overflow page, capped to the drawn grid capacity.
+pub fn overflow_count(total_games: usize) -> usize {
+    total_games.saturating_sub(PAGE0_MAX_GAMES).min(MAX_OVERFLOW_ROWS * OVERFLOW_COLS)
+}
 pub const ARROW_W: f32 = 26.0;
 pub const ARROW_GAP: f32 = 10.0;
 pub const ROW_GAP: f32 = 10.0;
@@ -192,10 +197,10 @@ pub fn max_canvas_size() -> (f32, f32) {
     (w.ceil(), h.ceil())
 }
 
-pub fn build_layout(canvas_w: f32, data: &OverlayViewData, morph: &MorphState) -> OverlayLayout {
+pub fn build_layout(canvas_w: f32, data: &OverlayViewData, morph: &MorphState, sample: &tbar::overlay_state::MorphSample) -> OverlayLayout {
     let (tw, th) = target_pill_size(data);
     let target_r = 26.0;
-    let (pw, ph, pr) = morph.pill_dims(tw, th, target_r);
+    let (pw, ph, pr) = sample.pill_dims(tw, th, target_r);
     let px = (canvas_w - pw) * 0.5;
     let py = 6.0; // small top breathing margin inside transparent canvas
     let pill_rect = [px, py, px + pw, py + ph];
@@ -212,7 +217,7 @@ pub fn build_layout(canvas_w: f32, data: &OverlayViewData, morph: &MorphState) -
     let mut confirm_cancel = None;
 
     // Only expose interactive hit rects once the pill content is substantially open.
-    let interactive = morph.phase() == tbar::overlay_state::MorphPhase::Open || morph.sample().content_alpha >= 0.5;
+    let interactive = morph.phase() == tbar::overlay_state::MorphPhase::Open || sample.content_alpha >= 0.5;
     let status_y = ey + PILL_PAD_TOP;
     let wifi_w = 34.0;
     let wifi_cx = ex + tw * 0.5;
@@ -290,8 +295,8 @@ pub fn draw(
     canvas_w: f32,
     icon_for: &dyn Fn(&str) -> Option<ID2D1Bitmap>,
 ) -> OverlayLayout {
-    let layout = build_layout(canvas_w, data, morph);
     let sample = morph.sample();
+    let layout = build_layout(canvas_w, data, morph, &sample);
 
     unsafe {
         surf.ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);

@@ -3,7 +3,6 @@
 
 pub mod anim;
 pub mod autostart;
-pub mod event_bus;
 pub mod forms;
 pub mod gamepad;
 pub mod ghelper;
@@ -16,7 +15,6 @@ pub mod overlay_tools;
 pub mod process_mgr;
 pub mod session_clock;
 pub mod startup;
-pub mod state;
 pub mod storage;
 pub mod suspend_journal;
 pub mod text_input;

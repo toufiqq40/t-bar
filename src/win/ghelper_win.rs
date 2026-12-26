@@ -2,7 +2,6 @@
 //! * AC/battery detection (`GetSystemPowerStatus`)
 //! * Current mode read from `%APPDATA%\GHelper\config.json`
 //! * CPU temperature read from ASUS ACPI driver (`\\.\ATKACPI`, `DSTS` `0x00120094`)
-//!   with MSI Afterburner `MAHMSharedMemory` as a zero-spawn fallback
 //! * Mode switching via `Ctrl+Shift+Alt+F16/F17/F18` hotkeys (`SendInput` virtual keys)
 
 use std::path::PathBuf;
@@ -51,15 +50,6 @@ extern "system" {
         lp_bytes_returned: *mut u32,
         lp_overlapped: *mut std::ffi::c_void,
     ) -> i32;
-    fn OpenFileMappingW(dw_desired_access: u32, b_inherit_handle: i32, lp_name: *const u16) -> isize;
-    fn MapViewOfFile(
-        h_file_mapping_object: isize,
-        dw_desired_access: u32,
-        dw_file_offset_high: u32,
-        dw_file_offset_low: u32,
-        dw_number_of_bytes_to_map: usize,
-    ) -> *const u8;
-    fn UnmapViewOfFile(lp_base_address: *const u8) -> i32;
     fn CloseHandle(h_object: isize) -> i32;
 }
 
@@ -76,10 +66,6 @@ const IOCTL_ATK_CONTROL: u32 = 0x0022_240C;
 const ATK_METHOD_DSTS: u32 = 0x5354_5344; // "DSTS"
 const ATK_TEMP_CPU: u32 = 0x0012_0094;
 const ATK_VALID_FLAG: u32 = 0x0001_0000; // 65536
-
-const FILE_MAP_READ: u32 = 0x0004;
-const MAHM_SIGNATURE: u32 = 0x4D41_484D; // 'MAHM'
-const MONITORING_SOURCE_ID_CPU_TEMPERATURE: u32 = 0x0000_0080;
 
 /// Returns `Some(true)` on AC power, `Some(false)` on battery, `None` if unknown.
 pub fn is_on_ac() -> Option<bool> {
@@ -157,66 +143,10 @@ fn read_cpu_temp_atkacpi() -> Option<f32> {
     }
 }
 
-/// Fallback CPU temperature read from MSI Afterburner shared memory (`MAHMSharedMemory`).
-fn read_cpu_temp_afterburner() -> Option<f32> {
-    unsafe {
-        let name = w!("MAHMSharedMemory");
-        let hmap = OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr());
-        if hmap == 0 {
-            return None;
-        }
-        let view = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
-        if view.is_null() {
-            let _ = CloseHandle(hmap);
-            return None;
-        }
-
-        let mut found: Option<f32> = None;
-        let sig = u32::from_le_bytes(std::slice::from_raw_parts(view, 4).try_into().unwrap_or([0; 4]));
-        if sig == MAHM_SIGNATURE {
-            let header_size = std::ptr::read_unaligned(view.add(8) as *const u32) as usize;
-            let num_entries = std::ptr::read_unaligned(view.add(12) as *const u32) as usize;
-            let entry_size = std::ptr::read_unaligned(view.add(16) as *const u32) as usize;
-
-            if header_size >= 20 && entry_size >= 1324 && num_entries <= 1024 {
-                let mut name_match: Option<f32> = None;
-                for i in 0..num_entries {
-                    let e = view.add(header_size + i * entry_size);
-                    let data = std::ptr::read_unaligned(e.add(1300) as *const f32);
-                    if !data.is_finite() || data <= 0.0 || data >= 150.0 {
-                        continue;
-                    }
-                    let src_id = std::ptr::read_unaligned(e.add(1320) as *const u32);
-                    if src_id == MONITORING_SOURCE_ID_CPU_TEMPERATURE {
-                        found = Some(data);
-                        break;
-                    }
-                    if name_match.is_none() {
-                        let raw_name = std::slice::from_raw_parts(e, 260);
-                        let end = raw_name.iter().position(|&b| b == 0).unwrap_or(260);
-                        if let Ok(s) = std::str::from_utf8(&raw_name[..end]) {
-                            if s.trim().eq_ignore_ascii_case("CPU temperature") {
-                                name_match = Some(data);
-                            }
-                        }
-                    }
-                }
-                if found.is_none() {
-                    found = name_match;
-                }
-            }
-        }
-
-        let _ = UnmapViewOfFile(view);
-        let _ = CloseHandle(hmap);
-        found
-    }
-}
-
-/// Read CPU temperature in °C: primary `\\.\ATKACPI` (matches G-Helper, no Afterburner required),
-/// fallback to MSI Afterburner shared memory (`MAHMSharedMemory`). Returns `None` on failure.
+/// Read CPU temperature in °C from ASUS ACPI (`\\.\ATKACPI`, `DSTS` `0x00120094`).
+/// Returns `None` on failure so a failed read is never treated as `< 50 °C`.
 pub fn read_cpu_temp_c() -> Option<f32> {
-    read_cpu_temp_atkacpi().or_else(read_cpu_temp_afterburner)
+    read_cpu_temp_atkacpi()
 }
 
 static HOTKEY_GUARD: InFlight = InFlight::new();

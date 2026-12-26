@@ -12,7 +12,7 @@ A lightweight native Windows 10/11 (x64) game launcher and controller overlay wr
   - Switches G-Helper to **Turbo** (`Ctrl+Shift+Alt+F18`) when a library game is running on AC, saving the current AC mode from `%APPDATA%\GHelper\config.json`.
   - After the game closes, waits until CPU temperature stays **below 50 °C for 3 consecutive seconds**, then restores the saved mode (`F16` Silent / `F17` Balanced).
   - Never touches the battery profile. Handles AC loss/return mid-game, games started on battery, and games closed on battery.
-  - Reads CPU temperature directly from ASUS ACPI (`\\.\ATKACPI`, `DSTS` `0x00120094`) with MSI Afterburner `MAHMSharedMemory` as a fallback. A failed read resets the cooldown timer and is never treated as `< 50 °C`.
+  - Reads CPU temperature directly from ASUS ACPI (`\\.\ATKACPI`, `DSTS` `0x00120094`). A failed read resets the cooldown timer and is never treated as `< 50 °C`.
 - **Hardware & System Controls:** MSI Afterburner / RTSS launch & auto-close (60 s after game exit), OSD toggle (`RTSSHooks64.dll` with `Ctrl+Q` fallback), Wi-Fi toggle (`wlanapi`), and Force Kill for stuck games.
 - **Minimal Footprint:** Pure event-driven `MsgWaitForMultipleObjectsEx` loop, no audio stack, GPU icon caches and swap chains released while hidden, and atomic `games.json` writes.
 

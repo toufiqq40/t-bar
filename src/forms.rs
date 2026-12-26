@@ -325,7 +325,6 @@ impl SettingsForm {
 pub enum ModalKind {
     Game(GameForm),
     ConfirmRemove { id: String, name: String, focus: usize },
-    ConfirmSwitch { new_game: Game, running_name: String, focus: usize },
 }
 
 impl ModalKind {
@@ -334,14 +333,10 @@ impl ModalKind {
         Self::ConfirmRemove { id, name, focus: 0 }
     }
 
-    pub fn confirm_switch(new_game: Game, running_name: String) -> Self {
-        Self::ConfirmSwitch { new_game, running_name, focus: 0 }
-    }
-
     pub fn focus_index(&self) -> usize {
         match self {
             ModalKind::Game(f) => f.focus.index(),
-            ModalKind::ConfirmRemove { focus, .. } | ModalKind::ConfirmSwitch { focus, .. } => (*focus).min(1),
+            ModalKind::ConfirmRemove { focus, .. } => (*focus).min(1),
         }
     }
 
@@ -352,7 +347,7 @@ impl ModalKind {
                 let next = f.focus.step(forward);
                 f.focus_control(next);
             }
-            ModalKind::ConfirmRemove { focus, .. } | ModalKind::ConfirmSwitch { focus, .. } => {
+            ModalKind::ConfirmRemove { focus, .. } => {
                 *focus = if *focus == 0 { 1 } else { 0 };
             }
         }
@@ -364,7 +359,7 @@ impl ModalKind {
                 let c = ModalControl::from_index(idx);
                 f.focus_control(c);
             }
-            ModalKind::ConfirmRemove { focus, .. } | ModalKind::ConfirmSwitch { focus, .. } => *focus = idx.min(1),
+            ModalKind::ConfirmRemove { focus, .. } => *focus = idx.min(1),
         }
     }
 

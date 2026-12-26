@@ -31,7 +31,7 @@ use tbar::gamepad::{self, NavEvent};
 use tbar::model::{Game, Library};
 use tbar::overlay_tools::AutoCloseTimer;
 use tbar::process_mgr::{self, SessionTick, SessionTracker};
-use tbar::{autostart, event_bus, launch_plan, overlay_tools, session_clock, ui_logic};
+use tbar::{autostart, launch_plan, overlay_tools, session_clock, ui_logic};
 use tbar::text_input::{Filter, TextField};
 
 use super::gfx::{Gfx, Surface};
@@ -363,7 +363,6 @@ pub fn auto_detect_running_game() {
                 last_disk_flush_ms: session_clock::now_ms(),
                 last_handoff_scan_ms: 0,
             });
-            tbar::state::set_game_running(true);
             {
                 let mut lib = a.library.borrow_mut();
                 if let Some(g) = lib.find_mut(&game.id) {
@@ -373,8 +372,6 @@ pub fn auto_detect_running_game() {
             a.save_library();
             a.update_timer();
             a.render();
-            event_bus::global().publish(event_bus::Event::GameStateChanged { game_id: Some(game.id) });
-            event_bus::global().publish(event_bus::Event::LibraryUpdated);
         }
     });
 }
@@ -432,11 +429,8 @@ pub fn add_and_attach_running_game(pid: u32, exe_path: &str, name: &str) -> Opti
             last_disk_flush_ms: session_clock::now_ms(),
             last_handoff_scan_ms: 0,
         });
-        tbar::state::set_game_running(true);
         a.update_timer();
         a.render();
-        event_bus::global().publish(event_bus::Event::GameStateChanged { game_id: Some(game_id.clone()) });
-        event_bus::global().publish(event_bus::Event::LibraryUpdated);
         Some(game_id)
     })
 }
@@ -520,6 +514,11 @@ pub fn create(minimized: bool, storage: tbar::storage::Storage, lib: Library, sa
             a.dpi.set(GetDpiForWindow(hwnd).max(96));
             a.icon.set(icon_small);
             a.taskbar_created_msg.set(tb_msg);
+            if let Some(saved) = tbar::ghelper::load_saved_mode(storage.dir()) {
+                a.ghelper.borrow_mut().restore_pending(saved);
+            } else if storage.dir().join(tbar::ghelper::SAVED_MODE_FILE).exists() {
+                tbar::ghelper::clear_saved_mode(storage.dir());
+            }
             *a.storage.borrow_mut() = Some(storage);
             *a.library.borrow_mut() = lib;
             a.save_locked.set(save_locked);
@@ -553,7 +552,6 @@ fn initial_library_focus(_a: &App) -> Hit {
 fn report_error(msg: &str) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static IN_ERROR_DIALOG: AtomicBool = AtomicBool::new(false);
-    event_bus::global().error(msg);
     if IN_ERROR_DIALOG.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return;
     }
@@ -655,7 +653,6 @@ impl App {
             *self.focused.borrow_mut() = None;
         }
         self.save_library();
-        event_bus::global().publish(event_bus::Event::LibraryUpdated);
         true
     }
 
@@ -667,6 +664,20 @@ impl App {
         }
         let now_ms = session_clock::mono_now().as_millis() as u64;
         let on_ac = ghelper_win::is_on_ac().unwrap_or(false);
+        // Delete the persisted file once G-Helper's config.json leaves Turbo after AC has settled.
+        if !game_running && self.ghelper.borrow().verifying_restore_mode().is_some() {
+            let cur = if self.ghelper.borrow().should_check_restore(now_ms, on_ac).is_some() {
+                ghelper_win::read_current_mode()
+            } else {
+                None
+            };
+            if self.ghelper.borrow_mut().try_confirm_restore(now_ms, on_ac, cur) {
+                if let Some(s) = self.storage.borrow().as_ref() {
+                    tbar::ghelper::clear_saved_mode(s.dir());
+                }
+                return;
+            }
+        }
         let cpu_temp = if self.ghelper.borrow().needs_temp(now_ms, on_ac) {
             ghelper_win::read_cpu_temp_c()
         } else {
@@ -676,21 +687,35 @@ impl App {
         match action {
             tbar::ghelper::GHelperAction::None => {}
             tbar::ghelper::GHelperAction::SaveAndSwitchTurbo => {
-                if let Some(mode) = ghelper_win::read_current_mode() {
-                    self.ghelper.borrow_mut().record_saved_mode(mode);
+                let persisted = self.storage.borrow().as_ref().and_then(|s| tbar::ghelper::load_saved_mode(s.dir()));
+                if let Some(existing) = persisted {
+                    // Never overwrite a pending persisted mode (especially not with Turbo).
+                    self.ghelper.borrow_mut().record_saved_mode(existing);
+                    ghelper_win::send_mode_hotkey_async(tbar::ghelper::GHelperMode::Turbo);
+                } else if let Some(mode) = ghelper_win::read_current_mode() {
                     if mode != tbar::ghelper::GHelperMode::Turbo {
+                        if let Some(s) = self.storage.borrow().as_ref() {
+                            let _ = tbar::ghelper::save_saved_mode(s.dir(), mode);
+                        }
+                        self.ghelper.borrow_mut().record_saved_mode(mode);
                         ghelper_win::send_mode_hotkey_async(tbar::ghelper::GHelperMode::Turbo);
+                    } else {
+                        self.ghelper.borrow_mut().record_saved_mode(mode);
                     }
-                } else {
-                    event_bus::global().error("Could not read current G-Helper mode from config.json; skipping Turbo switch.");
                 }
             }
             tbar::ghelper::GHelperAction::SwitchTurbo => {
                 ghelper_win::send_mode_hotkey_async(tbar::ghelper::GHelperMode::Turbo);
             }
             tbar::ghelper::GHelperAction::Restore(mode) => {
+                // Keep ghelper_restore.json on disk until config.json confirms the restored mode.
                 if mode != tbar::ghelper::GHelperMode::Turbo {
                     ghelper_win::send_mode_hotkey_async(mode);
+                }
+            }
+            tbar::ghelper::GHelperAction::RestoreAbandoned => {
+                if let Some(s) = self.storage.borrow().as_ref() {
+                    tbar::ghelper::clear_saved_mode(s.dir());
                 }
             }
         }
@@ -832,7 +857,7 @@ impl App {
         let focused = if let Some(m) = &modal {
             match m {
                 ModalKind::Game(f) => Some(Hit::Modal(f.focus)),
-                ModalKind::ConfirmRemove { focus, .. } | ModalKind::ConfirmSwitch { focus, .. } => {
+                ModalKind::ConfirmRemove { focus, .. } => {
                     if *focus == 1 {
                         Some(Hit::ConfirmOk)
                     } else {
@@ -1001,7 +1026,7 @@ impl App {
     }
 
     fn move_focus(&self, dir: ui_logic::Dir4) {
-        let is_confirm = self.modal.borrow().as_ref().map(|m| matches!(m, ModalKind::ConfirmRemove { .. } | ModalKind::ConfirmSwitch { .. })).unwrap_or(false);
+        let is_confirm = self.modal.borrow().as_ref().map(|m| matches!(m, ModalKind::ConfirmRemove { .. })).unwrap_or(false);
         if is_confirm {
             // Confirmation cards: Up/Down ONLY (ignore Left/Right).
             if matches!(dir, ui_logic::Dir4::Up | ui_logic::Dir4::Down) {
@@ -1293,7 +1318,6 @@ impl App {
                     self.scroll.set(0.0);
                     self.focused.borrow_mut().replace(Hit::CardLaunch(saved.id.clone()));
                     self.reveal_focused();
-                    event_bus::global().publish(event_bus::Event::LibraryUpdated);
                     self.update_timer();
                     self.render();
                 } else {
@@ -1327,7 +1351,6 @@ impl App {
         }
         self.close_modal();
         self.save_library();
-        event_bus::global().publish(event_bus::Event::LibraryUpdated);
         self.focused.borrow_mut().replace(self.first_card_focus().unwrap_or(Hit::AddGame));
         self.reveal_focused();
         self.render();
@@ -1387,7 +1410,6 @@ impl App {
             self.settings_form.borrow_mut().dirty = false;
             *self.save_msg.borrow_mut() = Some(("Saved!".to_string(), true)); // green #4ade80 in view
             self.save_msg_until_ms.set(session_clock::now_ms() + 4000);
-            event_bus::global().publish(event_bus::Event::LibraryUpdated);
             self.update_timer();
             self.render();
         }
@@ -1462,10 +1484,6 @@ impl App {
         let cur = self.modal.borrow().clone();
         match cur {
             Some(ModalKind::ConfirmRemove { id, .. }) => self.execute_confirmed_remove(&id),
-            Some(ModalKind::ConfirmSwitch { new_game, .. }) => {
-                self.close_modal();
-                self.perform_switch(new_game);
-            }
             _ => self.close_modal(),
         }
     }
@@ -1485,35 +1503,15 @@ impl App {
         let game = { self.library.borrow().games.iter().find(|g| g.id == game_id).cloned() };
         let Some(game) = game else { return };
 
-        // Another game is running -> Safe Switch flow: validate new game BEFORE stopping current!
+        // Another game is already running -> only inform the user (do not stop or switch).
         let current = self.session.borrow().as_ref().map(|s| (s.tracker.game_id.clone(), s.name.clone()));
         if let Some(current) = current {
             if current.0 != game.id {
-                if let Err(e) = launch_plan::validate_launch(&game) {
-                    report_error(&format!("Cannot switch to \"{}\":\n\n{}", game.name, e));
-                    return;
-                }
-                *self.modal.borrow_mut() = Some(ModalKind::confirm_switch(game, current.1));
-                *self.focused.borrow_mut() = Some(Hit::ConfirmCancel); // default Cancel
-                self.update_timer();
-                self.render();
+                report_error(&format!("{} is already running.", current.1));
                 return;
             }
         }
         self.perform_launch(game);
-    }
-
-    fn perform_switch(&self, new_game: Game) {
-        // Re-validate target plan BEFORE killing current game (safe order!).
-        let plan = match launch_plan::validate_launch(&new_game) {
-            Ok(p) => p,
-            Err(e) => {
-                report_error(&e);
-                return;
-            }
-        };
-        self.stop_session_internal(true); // Force Kill old game tree & save its playtime (auto-close cancelled on new launch below)
-        self.spawn_plan_for_game(&new_game, plan);
     }
 
     fn perform_launch(&self, game: Game) {
@@ -1572,7 +1570,6 @@ impl App {
                     last_disk_flush_ms: session_clock::now_ms(),
                     last_handoff_scan_ms: 0,
                 });
-                tbar::state::set_game_running(true);
                 {
                     let mut lib = self.library.borrow_mut();
                     if let Some(g) = lib.find_mut(&game.id) {
@@ -1580,8 +1577,6 @@ impl App {
                     }
                 }
                 self.save_library();
-                event_bus::global().publish(event_bus::Event::GameStateChanged { game_id: Some(game.id.clone()) });
-                event_bus::global().publish(event_bus::Event::LibraryUpdated);
                 self.scroll.set(0.0);
                 if self.modal.borrow().is_some() {
                     *self.modal.borrow_mut() = None;
@@ -1629,11 +1624,8 @@ impl App {
                 frozen_elapsed_secs: elapsed,
                 ended_at_ms: now_ms,
             });
-            tbar::state::set_game_running(false);
             self.save_library();
             self.auto_close.borrow_mut().schedule_at(now_ms); // 60 s Afterburner/RTSS auto-close countdown
-            event_bus::global().publish(event_bus::Event::GameStateChanged { game_id: None });
-            event_bus::global().publish(event_bus::Event::LibraryUpdated);
         }
         true
     }
@@ -1686,7 +1678,6 @@ impl App {
         if self.auto_close.borrow_mut().tick(now_ms) {
             std::thread::spawn(|| {
                 overlay_tools::win32::exit_tools_now();
-                event_bus::global().publish(event_bus::Event::OverlayStatusChanged);
             });
             self.render();
         }
@@ -1896,7 +1887,7 @@ impl App {
         if self.modal.borrow().is_some() {
             let m_clone = self.modal.borrow().as_ref().map(|m| match m {
                 ModalKind::Game(f) => (Some(f.focus), None),
-                ModalKind::ConfirmRemove { focus, .. } | ModalKind::ConfirmSwitch { focus, .. } => (None, Some(*focus)),
+                ModalKind::ConfirmRemove { focus, .. } => (None, Some(*focus)),
             });
             if let Some((game_fc, confirm_f)) = m_clone {
                 if let Some(fc) = game_fc {
@@ -2179,7 +2170,7 @@ impl App {
                     if let Some(f) = self.modal.borrow_mut().as_mut().and_then(|m| m.game_form_mut()) {
                         f.focus_control(*mc);
                     }
-                } else if let Some(ModalKind::ConfirmRemove { focus, .. } | ModalKind::ConfirmSwitch { focus, .. }) =
+                } else if let Some(ModalKind::ConfirmRemove { focus, .. }) =
                     self.modal.borrow_mut().as_mut()
                 {
                     *focus = match hit {
@@ -2261,7 +2252,11 @@ impl App {
                 self.settings_form.borrow_mut().focus = *sc;
                 self.focus_blur_settings_except(*sc);
             }
-            _ => {}
+            _ => {
+                let mut sf = self.settings_form.borrow_mut();
+                sf.afterburner.blur();
+                sf.rtss.blur();
+            }
         }
     }
 
