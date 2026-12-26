@@ -76,6 +76,8 @@ impl ModalControl {
 #[derive(Debug, Clone)]
 pub struct GameForm {
     pub id: Option<String>,
+    /// Generated ID preserved across failed save retries for a brand-new game (`id` stays `None`).
+    pub pending_id: Option<String>,
     pub name: TextField,
     pub exe_path: TextField,
     pub logo_path: TextField,
@@ -101,6 +103,7 @@ impl GameForm {
     pub fn for_add() -> Self {
         Self {
             id: None,
+            pending_id: None,
             name: TextField::new("", Filter::Text),
             exe_path: TextField::new("", Filter::Text),
             logo_path: TextField::new("", Filter::Text),
@@ -118,6 +121,7 @@ impl GameForm {
         let pt = hours_field_text(g.playtime_seconds);
         Self {
             id: Some(g.id.clone()),
+            pending_id: None,
             name: TextField::new(g.name.clone(), Filter::Text),
             exe_path: TextField::new(g.exe_path.clone(), Filter::Text),
             logo_path: TextField::new(g.logo_path.clone().unwrap_or_default(), Filter::Text),

@@ -210,6 +210,7 @@ struct OverlayState {
     wifi_hovered: Cell<bool>,
     auto_detect_poll_last: Cell<u64>,
     live_active: Cell<bool>,
+    last_render_key: Cell<Option<u64>>,
 }
 
 impl OverlayState {
@@ -243,6 +244,7 @@ impl OverlayState {
             wifi_hovered: Cell::new(false),
             auto_detect_poll_last: Cell::new(0),
             live_active: Cell::new(false),
+            last_render_key: Cell::new(None),
         }
     }
 }
@@ -615,6 +617,7 @@ impl OverlayState {
         *self.surface.borrow_mut() = None;
         *self.last_frame.borrow_mut() = None;
         *self.layout.borrow_mut() = None;
+        self.last_render_key.set(None);
         window_main::trim_gpu();
         self.try_flush_pending_resume();
     }
@@ -631,6 +634,7 @@ impl OverlayState {
         *self.surface.borrow_mut() = None;
         *self.last_frame.borrow_mut() = None;
         *self.layout.borrow_mut() = None;
+        self.last_render_key.set(None);
         window_main::trim_gpu();
     }
 
@@ -676,7 +680,7 @@ impl OverlayState {
 
     fn refresh_proc_cache(&self, force: bool) {
         let now_ms = session_clock::now_ms();
-        if force || now_ms.saturating_sub(self.last_proc_poll_ms.get()) >= 1000 {
+        if force || now_ms.saturating_sub(self.last_proc_poll_ms.get()) >= 2000 {
             self.last_proc_poll_ms.set(now_ms);
             let (ab, rtss) = overlay_tools::win32::tools_running_pair();
             self.cached_ab.set(ab);
@@ -737,8 +741,8 @@ impl OverlayState {
             }
         }
 
-        // Periodically check for a running game every 2 s if none is tracked yet.
-        if !self.live_active.get() && now_ms.saturating_sub(self.auto_detect_poll_last.get()) >= 2000 {
+        // Periodically check for a running game every 4 s if none is tracked yet.
+        if !self.live_active.get() && now_ms.saturating_sub(self.auto_detect_poll_last.get()) >= 4000 {
             self.auto_detect_poll_last.set(now_ms);
             window_main::auto_detect_running_game();
             if window_main::has_active_session() {
@@ -747,8 +751,43 @@ impl OverlayState {
         }
         self.refresh_proc_cache(false);
         if !self.morph.borrow().is_animating() {
-            self.render();
+            self.render_if_dirty();
         }
+    }
+
+    fn compute_render_key(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        let snap = window_main::overlay_snapshot();
+        snap.games.len().hash(&mut h);
+        snap.clock_24h.hash(&mut h);
+        snap.active_game_id.hash(&mut h);
+        snap.active_elapsed_secs.hash(&mut h);
+        self.suspended_pid.get().hash(&mut h);
+        // Clock changes once per minute.
+        (session_clock::now_ms() / 60_000).hash(&mut h);
+        self.dpi.get().hash(&mut h);
+        self.cached_ab.get().hash(&mut h);
+        self.cached_rtss.get().hash(&mut h);
+        self.osd_on.get().hash(&mut h);
+        WIFI_STATE.load(Ordering::Relaxed).hash(&mut h);
+        self.wifi_hovered.get().hash(&mut h);
+        self.overflow_page.get().hash(&mut h);
+        self.confirm.borrow().is_some().hash(&mut h);
+        if let Ok(f) = self.focus.try_borrow() {
+            format!("{f:?}").hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn render_if_dirty(&self) {
+        let key = self.compute_render_key();
+        if self.last_render_key.get() == Some(key) {
+            return;
+        }
+        self.last_render_key.set(Some(key));
+        self.render();
     }
 
     fn build_view_data(&self) -> OverlayViewData {
@@ -1367,7 +1406,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_PAINT => {
                 let _ = windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None);
-                OVERLAY.with(|o| o.render());
+                OVERLAY.with(|o| {
+                    if o.morph.borrow().is_animating() {
+                        o.render();
+                    } else {
+                        o.render_if_dirty();
+                    }
+                });
                 return LRESULT(0);
             }
             WM_KEYDOWN => {

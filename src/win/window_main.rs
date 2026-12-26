@@ -178,13 +178,13 @@ pub fn poll_gamepads() {
 }
 
 /// Called once per second from the message loop (even while T-BAR is hidden in the tray).
-/// Auto-detects externally started library games every 3 s and drives G-Helper AC mode switching.
+/// Auto-detects externally started library games every 5 s and drives G-Helper AC mode switching.
 pub fn poll_background() {
     APP.with(|a| {
         let no_session = a.session.borrow().is_none();
         if no_session {
             let n = a.bg_scan_tick.get().wrapping_add(1);
-            if n >= 3 {
+            if n >= 5 {
                 a.bg_scan_tick.set(0);
                 auto_detect_running_game();
             } else {
@@ -1284,7 +1284,10 @@ impl App {
 
         let built: std::result::Result<Game, String> = match &f.id {
             None => {
-                let base = Game::new(f.name.text.trim(), f.exe_path.text.trim());
+                let mut base = Game::new(f.name.text.trim(), f.exe_path.text.trim());
+                if let Some(pid) = &f.pending_id {
+                    base.id = pid.clone();
+                }
                 f.apply_to(&base, None)
             }
             Some(id) => {
@@ -1330,9 +1333,9 @@ impl App {
                         self.render();
                     }
                     Err(e) => {
-                        // Preserve generated ID so retrying doesn't create a different ID.
+                        // Preserve generated ID in pending_id (leaving f.id = None) so retry works as a new game.
                         if f.id.is_none() {
-                            f.id = Some(saved.id.clone());
+                            f.pending_id = Some(saved.id.clone());
                             *self.modal.borrow_mut() = Some(ModalKind::Game(f));
                         }
                         report_error(&format!("Could not save your game to games.json.\n\n{e}"));
@@ -1793,7 +1796,7 @@ impl App {
                     g.playtime_seconds = g.playtime_seconds.saturating_add(delta);
                 }
             }
-            let should_flush = now_ms.saturating_sub(s.last_disk_flush_ms) >= 10_000;
+            let should_flush = now_ms.saturating_sub(s.last_disk_flush_ms) >= 60_000;
             if should_flush {
                 s.last_disk_flush_ms = now_ms;
             }
@@ -1805,7 +1808,7 @@ impl App {
             }, should_flush, elapsed)
         };
 
-        // Flush playtime to disk every 10 s during gameplay (outside session borrow).
+        // Flush playtime to disk every 60 s during gameplay (outside session borrow).
         if after.1 && !self.save_library() {
             // Back off 30 s after a failed disk flush so we do not spam dialogs.
             if let Some(s) = self.session.borrow_mut().as_mut() {
