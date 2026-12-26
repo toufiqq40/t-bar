@@ -319,8 +319,21 @@ pub fn close() {
     OVERLAY.with(|o| o.close());
 }
 
-pub fn hide_immediate() {
-    OVERLAY.with(|o| o.finish_hide());
+/// Hide overlay immediately and retry resuming any suspended game up to 3 times.
+/// Returns `true` when nothing remains suspended (safe to quit).
+pub fn hide_immediate() -> bool {
+    OVERLAY.with(|o| {
+        for attempt in 0..3 {
+            o.finish_hide();
+            if o.suspended_pid.get().is_none() {
+                return true;
+            }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        o.suspended_pid.get().is_none()
+    })
 }
 
 /// Called by the main message loop while `is_animating()` is true.
@@ -701,16 +714,24 @@ impl OverlayState {
                         self.heartbeat_pulsing.set(false);
                         self.last_heartbeat_ms.set(now_ms);
                         self.update_timer();
-                    } else if !tbar::process_mgr::win32::is_pid_alive(pid) || elapsed >= 250 {
-                        // Process exited or re-suspend kept failing: stop 50 Hz pulsing, clear journal, and unpause playtime.
-                        self.heartbeat_pulsing.set(false);
-                        self.suspended_pid.set(None);
-                        self.last_heartbeat_ms.set(now_ms);
-                        if let Some(d) = window_main::data_dir() {
-                            let _ = tbar::suspend_journal::clear(&d);
+                    } else {
+                        let alive = tbar::process_mgr::win32::is_pid_alive(pid);
+                        if !alive || elapsed >= 250 {
+                            // Process exited, or re-suspend kept failing while process is already resumed & running:
+                            // stop 50 Hz pulsing, clear journal, and unpause playtime.
+                            self.heartbeat_pulsing.set(false);
+                            self.suspended_pid.set(None);
+                            self.last_heartbeat_ms.set(now_ms);
+                            if let Some(d) = window_main::data_dir() {
+                                let _ = tbar::suspend_journal::clear(&d);
+                            }
+                            window_main::set_session_paused(false);
+                            self.update_timer();
+                            if alive {
+                                // Fail safely: don't leave the overlay open over a live running game.
+                                self.close();
+                            }
                         }
-                        window_main::set_session_paused(false);
-                        self.update_timer();
                     }
                 }
             }

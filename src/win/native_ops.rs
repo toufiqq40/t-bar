@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use tbar::overlay_state::InFlight;
-use tbar::process_mgr::win32::{is_pid_alive, process_identity};
+use tbar::process_mgr::win32::process_identity;
 use tbar::suspend_journal::{self, JournalEntry, RecoveryOutcome};
 
 type NtFn = unsafe extern "system" fn(HANDLE) -> i32;
@@ -102,9 +102,27 @@ pub fn suspend_with_journal(data_dir: &Path, pid: u32) -> Result<JournalEntry, S
     }
 }
 
-/// Resume process (if still alive) and clear `suspend_journal.json`.
+/// Verify the journal's PID, creation time, and executable path match before calling `NtResumeProcess`,
+/// and clear `suspend_journal.json` only after the process is confirmed gone or resumed.
 pub fn resume_with_journal(data_dir: &Path, pid: u32) -> Result<(), String> {
-    let r = if is_pid_alive(pid) { resume_pid(pid) } else { Ok(()) };
+    let entry = match suspend_journal::read(data_dir)? {
+        Some(e) => e,
+        None => return Ok(()),
+    };
+    let Some((creation, path)) = process_identity(pid) else {
+        // Process already exited; clear the stale journal entry.
+        let _ = suspend_journal::clear(data_dir);
+        return Ok(());
+    };
+    if entry.pid != pid || creation != entry.creation_time || !suspend_journal::same_exe(&path, &entry.exe_path) {
+        // PID was recycled or does not match the suspended process; never resume an unrelated process.
+        let _ = suspend_journal::clear(data_dir);
+        return Err(format!(
+            "Refused to resume PID {pid}: process identity no longer matches suspend_journal.json ({})",
+            entry.exe_path
+        ));
+    }
+    let r = resume_pid(pid);
     if r.is_ok() {
         let _ = suspend_journal::clear(data_dir);
     }

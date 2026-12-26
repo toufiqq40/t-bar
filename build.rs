@@ -3,6 +3,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=tbar.rc");
     println!("cargo:rerun-if-changed=tbar.manifest");
+    println!("cargo:rerun-if-changed=tbar.ico");
     println!("cargo:rerun-if-changed=build.rs");
 
     #[cfg(windows)]

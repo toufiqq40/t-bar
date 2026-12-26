@@ -609,14 +609,15 @@ impl App {
         let active_id = self.session.borrow().as_ref().map(|s| s.tracker.game_id.clone());
         let removed_ids: Vec<String> = {
             let mut lib = self.library.borrow_mut();
-            let mut gone = Vec::new();
-            lib.games.retain(|g| {
-                let keep = active_id.as_deref() == Some(g.id.as_str()) || !is_game_missing_on_disk(g);
-                if !keep {
-                    gone.push(g.id.clone());
-                }
-                keep
-            });
+            let gone: Vec<String> = lib
+                .games
+                .iter()
+                .filter(|g| active_id.as_deref() != Some(g.id.as_str()) && is_game_missing_on_disk(g))
+                .map(|g| g.id.clone())
+                .collect();
+            for id in &gone {
+                lib.remove(id);
+            }
             gone
         };
         if removed_ids.is_empty() {
@@ -1301,27 +1302,41 @@ impl App {
         match built {
             Ok(saved) => {
                 let old_exe = cur_lib.games.iter().find(|g| g.id == saved.id).map(|g| g.exe_path.clone());
-                let mut lib = self.library.borrow_mut();
-                lib.upsert(saved.clone());
-                drop(lib);
-                if old_exe.as_deref() != Some(saved.exe_path.as_str()) {
-                    if let Some(s) = self.storage.borrow().as_ref() {
-                        s.remove_cached_icon(&saved.id);
+                let mut candidate = cur_lib.clone();
+                candidate.upsert(saved.clone());
+                let save_res = {
+                    let sb = self.storage.borrow();
+                    match sb.as_ref() {
+                        Some(s) => s.save(&candidate).map_err(|e| e.to_string()),
+                        None => Err("Storage is not initialized.".to_string()),
                     }
-                }
-                self.icons_gpu.borrow_mut().remove(&saved.id);
-                let ok = self.save_library();
-                if ok {
-                    self.modal.borrow_mut().take();
-                    self.modal_scroll.set(0.0);
-                    self.tab.set(Tab::Library);
-                    self.scroll.set(0.0);
-                    self.focused.borrow_mut().replace(Hit::CardLaunch(saved.id.clone()));
-                    self.reveal_focused();
-                    self.update_timer();
-                    self.render();
-                } else {
-                    report_error("Could not save your game to games.json.");
+                };
+                match save_res {
+                    Ok(()) => {
+                        *self.library.borrow_mut() = candidate;
+                        if old_exe.as_deref() != Some(saved.exe_path.as_str()) {
+                            if let Some(s) = self.storage.borrow().as_ref() {
+                                s.remove_cached_icon(&saved.id);
+                            }
+                        }
+                        self.icons_gpu.borrow_mut().remove(&saved.id);
+                        self.modal.borrow_mut().take();
+                        self.modal_scroll.set(0.0);
+                        self.tab.set(Tab::Library);
+                        self.scroll.set(0.0);
+                        self.focused.borrow_mut().replace(Hit::CardLaunch(saved.id.clone()));
+                        self.reveal_focused();
+                        self.update_timer();
+                        self.render();
+                    }
+                    Err(e) => {
+                        // Preserve generated ID so retrying doesn't create a different ID.
+                        if f.id.is_none() {
+                            f.id = Some(saved.id.clone());
+                            *self.modal.borrow_mut() = Some(ModalKind::Game(f));
+                        }
+                        report_error(&format!("Could not save your game to games.json.\n\n{e}"));
+                    }
                 }
             }
             Err(e) => {
@@ -1341,19 +1356,39 @@ impl App {
     }
 
     fn execute_confirmed_remove(&self, id: &str) {
-        {
-            let mut lib = self.library.borrow_mut();
-            lib.remove(id);
+        if self.save_locked.get() {
+            report_error("Your games.json could not be read earlier, so T-BAR has not removed anything (to protect your existing file).");
+            return;
         }
-        self.icons_gpu.borrow_mut().remove(id);
-        if let Some(s) = self.storage.borrow().as_ref() {
-            s.remove_cached_icon(id);
+        // Finalize active session playtime before removing the game.
+        if self.is_running_id(id) {
+            self.stop_session_internal(false);
         }
-        self.close_modal();
-        self.save_library();
-        self.focused.borrow_mut().replace(self.first_card_focus().unwrap_or(Hit::AddGame));
-        self.reveal_focused();
-        self.render();
+        let mut candidate = self.library.borrow().clone();
+        candidate.remove(id);
+        let save_res = {
+            let sb = self.storage.borrow();
+            match sb.as_ref() {
+                Some(s) => s.save(&candidate).map_err(|e| e.to_string()),
+                None => Err("Storage is not initialized.".to_string()),
+            }
+        };
+        match save_res {
+            Ok(()) => {
+                *self.library.borrow_mut() = candidate;
+                self.icons_gpu.borrow_mut().remove(id);
+                if let Some(s) = self.storage.borrow().as_ref() {
+                    s.remove_cached_icon(id);
+                }
+                self.close_modal();
+                self.focused.borrow_mut().replace(self.first_card_focus().unwrap_or(Hit::AddGame));
+                self.reveal_focused();
+                self.render();
+            }
+            Err(e) => {
+                report_error(&format!("Could not remove game from games.json.\n\n{e}"));
+            }
+        }
     }
 
     fn save_library(&self) -> bool {
@@ -2488,7 +2523,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 return LRESULT(0);
             }
             WM_DESTROY => {
-                super::overlay::hide_immediate();
+                if !super::overlay::hide_immediate() {
+                    report_error("Could not resume the suspended game while closing T-BAR. Restart T-BAR to auto-resume it safely.");
+                }
                 APP.with(|a| {
                     let _ = KillTimer(Some(hwnd), TIMER_ID);
                     // Save any remaining session playtime cleanly if the app really quits.

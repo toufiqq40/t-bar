@@ -4,7 +4,7 @@
 //! mean "not set", unknown fields are ignored and camelCase aliases are accepted. This keeps
 //! old portable `games.json` files readable during migration.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -155,16 +155,37 @@ impl Settings {
 
 // ---- Library ---------------------------------------------------------------
 
+/// Playtime history preserved when a game is removed or uninstalled.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedPlaytime {
+    #[serde(default, deserialize_with = "de_u64")]
+    pub playtime_seconds: u64,
+    #[serde(default, deserialize_with = "de_opt_u64", skip_serializing_if = "Option::is_none")]
+    pub last_played: Option<u64>,
+}
+
+/// Normalized lookup key for preserving playtime by executable path.
+pub fn playtime_key(exe_path: &str) -> String {
+    exe_path.trim().trim_matches('"').trim().replace('/', "\\").to_ascii_lowercase()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Library {
     pub version: u32,
     pub games: Vec<Game>,
     pub settings: Settings,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub saved_playtime: BTreeMap<String, SavedPlaytime>,
 }
 
 impl Default for Library {
     fn default() -> Self {
-        Self { version: FORMAT_VERSION, games: Vec::new(), settings: Settings::default() }
+        Self {
+            version: FORMAT_VERSION,
+            games: Vec::new(),
+            settings: Settings::default(),
+            saved_playtime: BTreeMap::new(),
+        }
     }
 }
 
@@ -186,7 +207,11 @@ impl Library {
                     Some(s @ Value::Object(_)) => serde_json::from_value(s).map_err(|e| format!("bad settings: {e}"))?,
                     _ => Settings::default(),
                 };
-                Library { version: FORMAT_VERSION, games, settings }
+                let saved_playtime = match map.remove("saved_playtime") {
+                    Some(sp @ Value::Object(_)) => serde_json::from_value(sp).unwrap_or_default(),
+                    _ => BTreeMap::new(),
+                };
+                Library { version: FORMAT_VERSION, games, settings, saved_playtime }
             }
             _ => return Err("expected a JSON object or list".to_string()),
         };
@@ -229,14 +254,34 @@ impl Library {
 
     pub fn remove(&mut self, id: &str) -> Option<Game> {
         let i = self.games.iter().position(|g| g.id == id)?;
-        Some(self.games.remove(i))
+        let g = self.games.remove(i);
+        if g.playtime_seconds > 0 || g.last_played.is_some() {
+            let key = playtime_key(&g.exe_path);
+            if !key.is_empty() {
+                let entry = self.saved_playtime.entry(key).or_default();
+                entry.playtime_seconds = entry.playtime_seconds.max(g.playtime_seconds);
+                entry.last_played = entry.last_played.max(g.last_played);
+            }
+        }
+        Some(g)
     }
 
-    /// Replace the game with the same id, or append it.
-    pub fn upsert(&mut self, game: Game) {
+    /// Replace the game with the same id, or append it (restoring saved playtime for the same exe path).
+    pub fn upsert(&mut self, mut game: Game) {
         match self.find_mut(&game.id) {
             Some(slot) => *slot = game,
-            None => self.games.push(game),
+            None => {
+                if game.playtime_seconds == 0 {
+                    let key = playtime_key(&game.exe_path);
+                    if let Some(sp) = self.saved_playtime.get(&key) {
+                        game.playtime_seconds = sp.playtime_seconds;
+                        if game.last_played.is_none() {
+                            game.last_played = sp.last_played;
+                        }
+                    }
+                }
+                self.games.push(game);
+            }
         }
     }
 }
@@ -350,5 +395,28 @@ mod tests {
         assert_eq!(lib.find(&id).unwrap().name, "B");
         assert!(lib.remove(&id).is_some());
         assert!(lib.remove(&id).is_none());
+    }
+
+    #[test]
+    fn remove_preserves_playtime_and_readd_restores_it() {
+        let mut lib = Library::default();
+        let mut g = Game::new("Demo", r"C:\Games\Demo\demo.exe");
+        g.playtime_seconds = 3600;
+        g.last_played = Some(1_700_000_000_000);
+        let id = g.id.clone();
+        lib.upsert(g);
+
+        assert!(lib.remove(&id).is_some());
+        assert!(lib.games.is_empty());
+
+        let parsed = Library::parse(&lib.to_json()).unwrap();
+        let mut readded = Game::new("Demo", "c:/games/demo/demo.exe");
+        readded.playtime_seconds = 0;
+        let mut lib2 = parsed;
+        let new_id = readded.id.clone();
+        lib2.upsert(readded);
+        let restored = lib2.find(&new_id).unwrap();
+        assert_eq!(restored.playtime_seconds, 3600);
+        assert_eq!(restored.last_played, Some(1_700_000_000_000));
     }
 }

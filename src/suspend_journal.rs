@@ -130,7 +130,7 @@ where
     vec![outcome]
 }
 
-fn same_exe(a: &str, b: &str) -> bool {
+pub fn same_exe(a: &str, b: &str) -> bool {
     let norm = |s: &str| s.trim().trim_matches('"').trim().replace('/', "\\");
     norm(a).eq_ignore_ascii_case(&norm(b))
 }
