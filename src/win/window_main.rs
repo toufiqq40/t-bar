@@ -1666,7 +1666,7 @@ impl App {
         }
         let taken = self.session.borrow_mut().take();
         if let Some(s) = taken {
-            if s.tracker.is_paused() && (force_kill || !super::overlay::has_pending_resume()) {
+            if s.tracker.is_paused() && (kill || !super::overlay::has_pending_resume()) {
                 if let Some(d) = self.storage.borrow().as_ref().map(|st| st.dir().to_path_buf()) {
                     let _ = tbar::suspend_journal::clear(&d);
                 }
