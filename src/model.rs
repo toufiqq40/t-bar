@@ -205,11 +205,13 @@ impl Library {
                 };
                 let settings = match map.remove("settings") {
                     Some(s @ Value::Object(_)) => serde_json::from_value(s).map_err(|e| format!("bad settings: {e}"))?,
-                    _ => Settings::default(),
+                    Some(Value::Null) | None => Settings::default(),
+                    Some(_) => return Err("\"settings\" must be an object".to_string()),
                 };
                 let saved_playtime = match map.remove("saved_playtime") {
-                    Some(sp @ Value::Object(_)) => serde_json::from_value(sp).unwrap_or_default(),
-                    _ => BTreeMap::new(),
+                    Some(sp @ Value::Object(_)) => serde_json::from_value(sp).map_err(|e| format!("bad saved_playtime entry: {e}"))?,
+                    Some(Value::Null) | None => BTreeMap::new(),
+                    Some(_) => return Err("\"saved_playtime\" must be an object".to_string()),
                 };
                 Library { version: FORMAT_VERSION, games, settings, saved_playtime }
             }

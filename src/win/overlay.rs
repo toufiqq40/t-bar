@@ -183,7 +183,7 @@ struct OverlayState {
     hwnd: Cell<HWND>,
     dpi: Cell<u32>,
     surface: RefCell<Option<Surface>>,
-    icons_gpu: RefCell<HashMap<String, (String, ID2D1Bitmap)>>,
+    icons_gpu: RefCell<HashMap<String, (String, Option<ID2D1Bitmap>)>>,
     morph: RefCell<MorphState>,
     last_frame: RefCell<Option<Instant>>,
     pulse_epoch: Instant,
@@ -771,6 +771,16 @@ impl OverlayState {
             g.name.hash(&mut h);
             g.exe_path.hash(&mut h);
             g.logo_path.hash(&mut h);
+            g.playtime_seconds.hash(&mut h);
+        }
+        if let Some(ls) = session_clock::last_session() {
+            let now = session_clock::now_ms();
+            ls.visible_at(now).hash(&mut h);
+            ls.game_id.hash(&mut h);
+            ls.frozen_elapsed_secs.hash(&mut h);
+            ls.ended_at_ms.hash(&mut h);
+        } else {
+            false.hash(&mut h);
         }
         snap.clock_24h.hash(&mut h);
         snap.active_game_id.hash(&mut h);
@@ -795,7 +805,9 @@ impl OverlayState {
         }
         self.wifi_hovered.get().hash(&mut h);
         self.overflow_page.get().hash(&mut h);
-        self.confirm.borrow().is_some().hash(&mut h);
+        if let Ok(c) = self.confirm.try_borrow() {
+            format!("{c:?}").hash(&mut h);
+        }
         if let Ok(f) = self.focus.try_borrow() {
             format!("{f:?}").hash(&mut h);
         }
@@ -885,16 +897,15 @@ impl OverlayState {
         let key = icon_source_key(game);
         if let Some((ck, bmp)) = self.icons_gpu.borrow().get(&game.id) {
             if *ck == key {
-                return Some(bmp.clone());
+                return bmp.clone();
             }
         }
-        let img = window_main::icon_file_for(game)?;
-        let bmp = wic::decode_circle_pbgra(&img, 128)
-            .ok()
-            .and_then(|pbgra| surf.create_pm_bitmap(&pbgra, 128, 128).ok());
-        if let Some(b) = &bmp {
-            self.icons_gpu.borrow_mut().insert(game.id.clone(), (key, b.clone()));
-        }
+        let bmp = window_main::icon_file_for(game).and_then(|img| {
+            wic::decode_circle_pbgra(&img, 128)
+                .ok()
+                .and_then(|pbgra| surf.create_pm_bitmap(&pbgra, 128, 128).ok())
+        });
+        self.icons_gpu.borrow_mut().insert(game.id.clone(), (key, bmp.clone()));
         bmp
     }
 

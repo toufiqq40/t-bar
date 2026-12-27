@@ -15,8 +15,7 @@ pub const BTN_B: u16 = 0x2000;
 pub const DEADZONE: i16 = 16000;
 pub const REPEAT_INTERVAL: Duration = Duration::from_millis(190);
 pub const GUIDE_TAP_MAX: Duration = Duration::from_millis(600);
-pub const IDLE_POLL_MS: u32 = 20;
-pub const ACTIVE_POLL_MS: u32 = 20;
+pub const POLL_MS: u32 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavEvent {

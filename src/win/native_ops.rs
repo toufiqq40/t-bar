@@ -109,12 +109,19 @@ pub fn resume_with_journal(data_dir: &Path, pid: u32) -> Result<(), String> {
         Some(e) => e,
         None => return Ok(()),
     };
+    if entry.pid != pid {
+        // Never query or clear a journal belonging to a different suspended PID.
+        return Err(format!(
+            "Refused to resume PID {pid}: suspend_journal.json tracks PID {}",
+            entry.pid
+        ));
+    }
     let Some((creation, path)) = process_identity(pid) else {
         // Process already exited; clear the stale journal entry.
         let _ = suspend_journal::clear(data_dir);
         return Ok(());
     };
-    if entry.pid != pid || creation != entry.creation_time || !suspend_journal::same_exe(&path, &entry.exe_path) {
+    if creation != entry.creation_time || !suspend_journal::same_exe(&path, &entry.exe_path) {
         // PID was recycled or does not match the suspended process; never resume an unrelated process.
         let _ = suspend_journal::clear(data_dir);
         return Err(format!(

@@ -80,7 +80,29 @@ pub fn run() {
     });
 
     // Crash recovery: auto-resume any game left suspended by a previous crash (identity checked).
-    let _ = native_ops::recover_journal_at_startup(storage.dir());
+    for outcome in native_ops::recover_journal_at_startup(storage.dir()) {
+        match outcome {
+            tbar::suspend_journal::RecoveryOutcome::ResumeFailed(entry, err) => {
+                let msg = format!(
+                    "Could not auto-resume a previously suspended game:\n\n{} (PID {})\n{err}\n\nThe recovery journal was kept intact.",
+                    entry.exe_path, entry.pid
+                );
+                unsafe {
+                    MessageBoxW(None, &HSTRING::from(&msg), w!("T-BAR — recovery problem"), MB_OK | MB_ICONERROR);
+                }
+            }
+            tbar::suspend_journal::RecoveryOutcome::QuarantinedCorrupt(bad_path) => {
+                let msg = format!(
+                    "A corrupted suspend recovery journal was quarantined to:\n\n{}",
+                    bad_path.display()
+                );
+                unsafe {
+                    MessageBoxW(None, &HSTRING::from(&msg), w!("T-BAR — recovery warning"), MB_OK | MB_ICONERROR);
+                }
+            }
+            _ => {}
+        }
+    }
 
     if let Err(e) = window_main::create(args.minimized, storage, lib, save_locked) {
         unsafe {
@@ -129,13 +151,7 @@ fn message_loop() {
     unsafe {
         'outer: loop {
             let animating = overlay::is_animating();
-            let active = window_main::is_visible() || overlay::is_visible() || overlay::has_pending_resume();
-            let interval = if active {
-                tbar::gamepad::ACTIVE_POLL_MS
-            } else {
-                tbar::gamepad::IDLE_POLL_MS
-            };
-            let interval_dur = Duration::from_millis(interval as u64);
+            let interval_dur = Duration::from_millis(tbar::gamepad::POLL_MS as u64);
 
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {

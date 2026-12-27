@@ -88,7 +88,7 @@ struct App {
     cur_timer_ms: Cell<u32>,
     last_banner_secs: Cell<u64>,
 
-    icons_gpu: RefCell<HashMap<String, (String, ID2D1Bitmap)>>,
+    icons_gpu: RefCell<HashMap<String, (String, Option<ID2D1Bitmap>)>>,
 
     session: RefCell<Option<ActiveSession>>,
     launching_in_flight: Cell<bool>,
@@ -149,6 +149,12 @@ impl App {
     }
 }
 
+/// Shared generation counter read by background auto-close threads so cancelling
+/// or scheduling a new timer aborts an already-dispatched `exit_tools_now()`.
+static AUTO_CLOSE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Serializes Afterburner launch against background `exit_tools_now()` so generation check + kill are atomic.
+static TOOLS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 thread_local! {
     static APP: App = App::new();
 }
@@ -171,7 +177,7 @@ pub fn any_pad_button_held() -> bool {
     })
 }
 
-/// Poll XInput controllers (called by the message loop at 80 ms idle / 20 ms active).
+/// Poll XInput controllers (called by the message loop every 20 ms).
 pub fn poll_gamepads() {
     APP.with(|a| a.poll_gamepads());
     super::overlay::flush_pending_resume();
@@ -349,9 +355,14 @@ pub fn auto_detect_running_game() {
             });
         if let Some((game, pid, tracked_path)) = matched {
             session_clock::clear_last_session();
-            a.auto_close.borrow_mut().cancel();
+            {
+                let mut ac = a.auto_close.borrow_mut();
+                ac.cancel();
+                AUTO_CLOSE_GEN.store(ac.generation(), std::sync::atomic::Ordering::SeqCst);
+            }
             if !a.tools_manually_stopped.get() {
                 let ab_path = a.library.borrow().settings.afterburner_path.clone();
+                let _g = TOOLS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 overlay_tools::win32::launch_afterburner_minimized(&ab_path);
             }
             let tracker = SessionTracker::new(&game.id, pid, tracked_path.is_some(), session_clock::mono_now());
@@ -378,17 +389,17 @@ pub fn auto_detect_running_game() {
 
 /// Returns true if an executable path already matches any game (or tracked exe) in the library.
 pub fn is_exe_in_library(exe_path: &str) -> bool {
-    let needle = exe_path.trim();
+    let needle = launch_plan::normalize_exe_path(exe_path);
     if needle.is_empty() {
         return false;
     }
     APP.with(|a| {
         let lib = a.library.borrow();
         lib.games.iter().any(|g| {
-            g.exe_path.trim().eq_ignore_ascii_case(&needle)
+            launch_plan::normalize_exe_path(&g.exe_path) == needle
                 || g.tracked_exe_path
                     .as_deref()
-                    .map(|p| p.trim().eq_ignore_ascii_case(&needle))
+                    .map(|p| launch_plan::normalize_exe_path(p) == needle)
                     .unwrap_or(false)
         })
     })
@@ -410,14 +421,19 @@ pub fn add_and_attach_running_game(pid: u32, exe_path: &str, name: &str) -> Opti
 
         {
             let mut lib = a.library.borrow_mut();
-            lib.games.push(game.clone());
+            lib.upsert(game.clone());
         }
         a.save_library();
 
         session_clock::clear_last_session();
-        a.auto_close.borrow_mut().cancel();
+        {
+            let mut ac = a.auto_close.borrow_mut();
+            ac.cancel();
+            AUTO_CLOSE_GEN.store(ac.generation(), std::sync::atomic::Ordering::SeqCst);
+        }
         if !a.tools_manually_stopped.get() {
             let ab_path = a.library.borrow().settings.afterburner_path.clone();
+            let _g = TOOLS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             overlay_tools::win32::launch_afterburner_minimized(&ab_path);
         }
         let tracker = SessionTracker::new(&game_id, pid, false, session_clock::mono_now());
@@ -457,7 +473,10 @@ pub fn settings_tool_paths() -> (String, String) {
 
 pub fn cancel_auto_close_from_overlay() {
     APP.with(|a| {
-        a.auto_close.borrow_mut().cancel();
+        let mut ac = a.auto_close.borrow_mut();
+        ac.cancel();
+        AUTO_CLOSE_GEN.store(ac.generation(), std::sync::atomic::Ordering::SeqCst);
+        drop(ac);
         a.update_timer();
     });
 }
@@ -946,7 +965,7 @@ impl App {
         {
             if let Some((cached_key, bmp)) = self.icons_gpu.borrow().get(&game.id) {
                 if *cached_key == key {
-                    return Some(bmp.clone());
+                    return bmp.clone();
                 }
             }
         }
@@ -963,9 +982,7 @@ impl App {
         let bmp = image_file.and_then(|p| {
             wic::decode_circle_pbgra(&p, 128).ok().and_then(|pbgra| surf.create_pm_bitmap(&pbgra, 128, 128).ok())
         });
-        if let Some(b) = &bmp {
-            self.icons_gpu.borrow_mut().insert(game.id.clone(), (key, b.clone()));
-        }
+        self.icons_gpu.borrow_mut().insert(game.id.clone(), (key, bmp.clone()));
         bmp
     }
 
@@ -1324,7 +1341,9 @@ impl App {
                         self.modal.borrow_mut().take();
                         self.modal_scroll.set(0.0);
                         self.tab.set(Tab::Library);
-                        self.scroll.set(0.0);
+                        if f.id.is_none() {
+                            self.scroll.set(0.0);
+                        }
                         self.focused.borrow_mut().replace(Hit::CardLaunch(saved.id.clone()));
                         self.reveal_focused();
                         self.update_timer();
@@ -1579,12 +1598,19 @@ impl App {
 
         // New session clears frozen badge and cancels Afterburner auto-close (generation counter).
         session_clock::clear_last_session();
-        self.auto_close.borrow_mut().cancel();
+        {
+            let mut ac = self.auto_close.borrow_mut();
+            ac.cancel();
+            AUTO_CLOSE_GEN.store(ac.generation(), std::sync::atomic::Ordering::SeqCst);
+        }
         self.tools_manually_stopped.set(false);
 
         let ab_path = self.library.borrow().settings.afterburner_path.clone();
         // Launch MSI Afterburner ONLY on game launch (never merely opening windows).
-        overlay_tools::win32::launch_afterburner_minimized(&ab_path);
+        {
+            let _g = TOOLS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            overlay_tools::win32::launch_afterburner_minimized(&ab_path);
+        }
 
         // Grant foreground permission BEFORE spawning so fast-starting games can take focus immediately.
         process_mgr::win32::allow_foreground_any();
@@ -1640,7 +1666,7 @@ impl App {
         }
         let taken = self.session.borrow_mut().take();
         if let Some(s) = taken {
-            if s.tracker.is_paused() {
+            if s.tracker.is_paused() && (force_kill || !super::overlay::has_pending_resume()) {
                 if let Some(d) = self.storage.borrow().as_ref().map(|st| st.dir().to_path_buf()) {
                     let _ = tbar::suspend_journal::clear(&d);
                 }
@@ -1661,7 +1687,11 @@ impl App {
                 ended_at_ms: now_ms,
             });
             self.save_library();
-            self.auto_close.borrow_mut().schedule_at(now_ms); // 60 s Afterburner/RTSS auto-close countdown
+            {
+                let mut ac = self.auto_close.borrow_mut();
+                ac.schedule_at(now_ms); // 60 s Afterburner/RTSS auto-close countdown
+                AUTO_CLOSE_GEN.store(ac.generation(), std::sync::atomic::Ordering::SeqCst);
+            }
         }
         true
     }
@@ -1712,7 +1742,13 @@ impl App {
 
         // Afterburner/RTSS 60-second auto-close (run off UI thread so taskkill never freezes T-BAR).
         if self.auto_close.borrow_mut().tick(now_ms) {
-            std::thread::spawn(|| {
+            let gen = self.auto_close.borrow().generation();
+            AUTO_CLOSE_GEN.store(gen, std::sync::atomic::Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let _g = TOOLS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                if AUTO_CLOSE_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                    return;
+                }
                 overlay_tools::win32::exit_tools_now();
             });
             self.render();
@@ -1772,7 +1808,7 @@ impl App {
                     } else {
                         process_mgr::win32::find_pid_by_full_path(tp)
                     }
-                } else if !child_alive || now_ms.saturating_sub(s.last_handoff_scan_ms) >= 1_000 {
+                } else if now_ms.saturating_sub(s.last_handoff_scan_ms) >= 1_000 {
                     s.last_handoff_scan_ms = now_ms;
                     process_mgr::win32::find_pid_by_full_path(tp)
                 } else {
